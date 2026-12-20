@@ -1,10 +1,12 @@
 """Command line interface: `openingsim --help`."""
 
 import json
+import time
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Annotated
 
+import chess
 import typer
 
 from .db import GameDB
@@ -161,6 +163,113 @@ def positions(
         with open(json_out, "w") as f:
             json.dump(rows, f, indent=1)
         typer.echo(f"\nSaved {len(rows)} positions to {json_out}")
+
+
+LineOpt = Annotated[str, typer.Option(help="Start after these moves, e.g. 'd4 d5 c4 dxc4'")]
+FenOpt = Annotated[str | None, typer.Option(help="Or start from this FEN position")]
+ModelOpt = Annotated[str, typer.Option(help="Maia-3 model size: 5m (fast) or 23m (more accurate)")]
+
+
+@app.command()
+def predict(
+    line: LineOpt = "",
+    fen: FenOpt = None,
+    elo: Annotated[int, typer.Option(help="Rating of the player to move")] = 1500,
+    opp_elo: Annotated[int | None, typer.Option(help="Opponent's rating (default: same)")] = None,
+    model: ModelOpt = "5m",
+    top: Annotated[int, typer.Option(help="How many moves to show")] = 10,
+):
+    """Show which moves a human of a given rating would play in a position."""
+    from .policy.maia3 import Maia3Policy
+
+    board = _start_board(line, fen)
+    policy = Maia3Policy(model)
+    probs, (win, draw, loss) = policy.evaluate([board], [(elo, opp_elo or elo)])[0]
+
+    side = "White" if board.turn == chess.WHITE else "Black"
+    typer.echo(f"{_describe(board, line, fen)}: {side} ({elo}) to move vs {opp_elo or elo}\n")
+    for move, p in sorted(probs.items(), key=lambda kv: kv[1], reverse=True)[:top]:
+        typer.echo(f"  {board.san(move):<8} {p:6.1%}  {'#' * round(p * 40)}")
+    typer.echo(f"\nMaia's outlook for {side}: win {win:.0%}  draw {draw:.0%}  loss {loss:.0%}")
+
+
+@app.command()
+def simulate(
+    line: LineOpt = "",
+    fen: FenOpt = None,
+    white_elo: Annotated[int, typer.Option(help="White's rating")] = 1500,
+    black_elo: Annotated[int, typer.Option(help="Black's rating")] = 1500,
+    games: Annotated[int, typer.Option(help="How many games to play")] = 1000,
+    until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
+    judge: Annotated[str, typer.Option(help="Who scores unfinished games: stockfish, maia, or both")] = "stockfish",
+    depth: Annotated[int, typer.Option(help="Stockfish search depth")] = 12,
+    model: ModelOpt = "5m",
+    seed: Annotated[int | None, typer.Option(help="Random seed, for repeatable results")] = None,
+    show: Annotated[int, typer.Option(help="How many sample games to print")] = 3,
+):
+    """Play many human-like games from a position and report the expected score."""
+    from .judge import MaiaJudge, StockfishJudge
+    from .policy.maia3 import Maia3Policy
+    from .simulate import Summary, play_games, score_games
+
+    if judge not in ("stockfish", "maia", "both"):
+        raise typer.BadParameter("judge must be stockfish, maia, or both")
+    board = _start_board(line, fen)
+    if board.fullmove_number > until_move:
+        raise typer.BadParameter(f"the position is already past move {until_move}; raise --until-move")
+
+    t0 = time.perf_counter()
+    maia = Maia3Policy(model)
+    t1 = time.perf_counter()
+    sims = play_games(board, maia, maia, white_elo, black_elo, games, until_move, seed)
+    t2 = time.perf_counter()
+
+    judges = {"stockfish": lambda: StockfishJudge(depth), "maia": lambda: MaiaJudge(maia)}
+    names = list(judges) if judge == "both" else [judge]
+    summaries, timings = {}, [f"load {t1 - t0:.1f}s", f"play {t2 - t1:.1f}s"]
+    for name in names:
+        start = time.perf_counter()
+        j = judges[name]()
+        try:
+            summaries[name] = Summary.of(score_games(sims, j, white_elo, black_elo))
+        finally:
+            j.close()
+        timings.append(f"{name} {time.perf_counter() - start:.1f}s")
+
+    typer.echo(f"{games} games from {_describe(board, line, fen)} (White {white_elo} vs Black {black_elo})\n")
+    for name, s in summaries.items():
+        typer.echo(
+            f"  {name:<9} White scores {s.white_score:5.1%} ± {s.margin:.1%}   "
+            f"(win {s.win:.0%}  draw {s.draw:.0%}  loss {s.loss:.0%})"
+        )
+    ends = defaultdict(int)
+    for g in sims:
+        ends[g.end] += 1
+    typer.echo("\nHow games ended: " + ", ".join(f"{n} {end}" for end, n in sorted(ends.items(), key=lambda kv: -kv[1])))
+    typer.echo("Time: " + " · ".join(timings))
+
+    for g in sims[:show]:
+        result = {(1.0, 0.0, 0.0): "1-0", (0.0, 0.0, 1.0): "0-1", (0.0, 1.0, 0.0): "½-½"}.get(g.result, "judged")
+        typer.echo(f"\n[{g.end}, {result}] {board.variation_san(g.moves)}")
+
+
+def _start_board(line: str, fen: str | None) -> chess.Board:
+    try:
+        board = chess.Board(fen) if fen else chess.Board()
+        for san in line.split():
+            board.push_san(san)
+    except ValueError as e:
+        raise typer.BadParameter(f"bad position or move: {e}")
+    return board
+
+
+def _describe(board: chess.Board, line: str, fen: str | None) -> str:
+    """'1. d4 d5 2. c4 dxc4', 'FEN ...', or 'the start position'."""
+    if fen:
+        return f"FEN {board.fen()}"
+    if line:
+        return chess.Board().variation_san(board.move_stack)
+    return "the start position"
 
 
 def _load_tree(usernames: list[str], color: str, tc: str, source: str | None) -> Node:
