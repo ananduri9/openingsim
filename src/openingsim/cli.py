@@ -62,17 +62,19 @@ def fetch(
     if since:
         since_ms = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() * 1000)
     if not full:  # only download games newer than what we already have
-        latest = db.latest_played_at(source, username, speeds)
+        latest = db.last_fetched(source, username, speeds)
         if latest and (since_ms is None or latest > since_ms):
             since_ms = latest
             typer.echo(f"Already have games up to {_date(latest)}; downloading newer ones.")
 
     seen = added = 0
+    newest = None
     batch = []
     try:
         for game in SOURCES[source](username, speeds, since_ms, max_games):
             batch.append(game)
             seen += 1
+            newest = max(newest or 0, game.played_at)
             if len(batch) >= 200:
                 added += db.add_games(batch)
                 batch.clear()
@@ -82,6 +84,8 @@ def fetch(
         raise typer.Exit(1)
     finally:
         added += db.add_games(batch)  # keep what we got, even if interrupted
+    if newest:  # only after a complete download, so an interrupted one gets retried
+        db.record_fetch(source, username, speeds, newest)
     typer.echo(f"Done: {seen} games downloaded, {added} new.")
 
 
@@ -239,7 +243,7 @@ def simulate(
     typer.echo(f"{games} games from {_describe(board, line, fen)} (White {white_elo} vs Black {black_elo})\n")
     for name, s in summaries.items():
         typer.echo(
-            f"  {name:<9} White scores {s.white_score:5.1%} ± {s.margin:.1%}   "
+            f"  {name:<9} White scores {s.score:5.1%} ± {s.margin:.1%}   "
             f"(win {s.win:.0%}  draw {s.draw:.0%}  loss {s.loss:.0%})"
         )
     ends = defaultdict(int)
@@ -251,6 +255,278 @@ def simulate(
     for g in sims[:show]:
         result = {(1.0, 0.0, 0.0): "1-0", (0.0, 0.0, 1.0): "0-1", (0.0, 1.0, 0.0): "½-½"}.get(g.result, "judged")
         typer.echo(f"\n[{g.end}, {result}] {board.variation_san(g.moves)}")
+
+
+# ---- Phase 3: personalized comparisons ---------------------------------------
+
+OpponentOpt = Annotated[str | None, typer.Option(
+    help="Opponent: a username (fetch their games first), or 'maia' for a typical player. "
+         "Default: your real opponents (the moves people actually played against you)")]
+OppEloOpt = Annotated[int | None, typer.Option(help="Override the opponent's rating")]
+EloOpt = Annotated[int | None, typer.Option(help="Override your rating (default: your Chess.com/Lichess rating)")]
+GamesOpt = Annotated[int, typer.Option(help="Games to simulate per move")]
+JudgeOpt = Annotated[str, typer.Option(help="Who scores unfinished games: stockfish or maia")]
+SeedOpt = Annotated[int | None, typer.Option(help="Random seed, for repeatable results")]
+
+
+@app.command()
+def compare(
+    usernames: Usernames,
+    color: ColorOpt = "white",
+    line: LineOpt = "",
+    fen: FenOpt = None,
+    opponent: OpponentOpt = None,
+    opp_elo: OppEloOpt = None,
+    elo: EloOpt = None,
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    games: GamesOpt = 1000,
+    candidates: Annotated[int, typer.Option(help="How many of Maia's top moves to add to yours")] = 3,
+    until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
+    judge: JudgeOpt = "stockfish",
+    model: ModelOpt = "5m",
+    seed: SeedOpt = 1,
+):
+    """Which move should you play here? Simulates each option and ranks them."""
+    from .compare import candidate_moves, compare_moves
+
+    board = _start_board(line, fen)
+    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    if board.turn != you.color:
+        raise typer.BadParameter(f"it's not {color}'s move after this line")
+
+    moves = candidate_moves(board, you, maia, opp.rating, top=candidates)
+    typer.echo(f"Position: {_describe(board, line, fen)}  ({len(moves)} candidate moves, {games} games each)")
+    j = _make_judge(judge, maia)
+    try:
+        result = compare_moves(board, you, opp, j, moves, games, until_move, seed,
+                               progress=lambda san: typer.echo(f"  simulating {san} ...", err=True))
+    finally:
+        j.close()
+    _print_comparison(result)
+
+
+@app.command()
+def recommend(
+    usernames: Usernames,
+    color: ColorOpt = "white",
+    opponent: OpponentOpt = None,
+    opp_elo: OppEloOpt = None,
+    elo: EloOpt = None,
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    positions: Annotated[int, typer.Option(help="How many of your key positions to check")] = 3,
+    min_games: Annotated[int, typer.Option(help="Only positions you've reached this often")] = 10,
+    games: Annotated[int, typer.Option(help="Games per move in the first, quick check")] = 500,
+    confirm_games: Annotated[int, typer.Option(help="Games per move when re-checking a promising move")] = 2000,
+    candidates: Annotated[int, typer.Option(help="How many of Maia's top moves to add to yours")] = 3,
+    until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
+    judge: JudgeOpt = "stockfish",
+    model: ModelOpt = "5m",
+    seed: SeedOpt = 1,
+):
+    """Check your key positions and rank the best opening changes.
+
+    Two steps, to avoid being fooled by luck: a quick check of every candidate, then any
+    move that looks better is re-checked with a fresh random seed and more games.
+    """
+    from .compare import Recommendation, candidate_moves, compare_moves
+
+    maia, you, opp, root = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    spots = [kp for kp in key_positions(root, color, min_games=min_games)
+             if kp.node.white_to_move == (you.color == chess.WHITE)][:positions]
+    if not spots:
+        typer.echo("No key positions where it's your move. Try a lower --min-games.")
+        return
+
+    recs = []
+    j = _make_judge(judge, maia)
+    try:
+        for i, kp in enumerate(spots, 1):
+            board = chess.Board(kp.node.fen)
+            moves = candidate_moves(board, you, maia, opp.rating, top=candidates)
+            typer.echo(f"[{i}/{len(spots)}] {kp.line_text}  ({kp.node.games} games, {len(moves)} moves to try)")
+            show = lambda san: typer.echo(f"  simulating {san} ...", err=True)
+            result = compare_moves(board, you, opp, j, moves, games, until_move, seed, show)
+            _print_comparison(result, indent="  ")
+            best = result.candidates[0]
+            if best.clear_gain:
+                # Re-check the promising move against your usual moves, with fresh randomness.
+                typer.echo(f"  {best.san} looks better. Re-checking with {confirm_games} games and a new seed ...")
+                recheck = [(c.move, c.share) for c in result.candidates if c is best or c.share > 0]
+                result = compare_moves(board, you, opp, j, recheck, confirm_games, until_move,
+                                       (seed or 0) + 1000, show)
+                _print_comparison(result, indent="  ")
+                verdict = "confirmed ✅" if result.candidates[0].clear_gain else "not confirmed (probably luck)"
+                typer.echo(f"  Re-check: {verdict}\n")
+            recs.append(Recommendation(kp.line_text, kp.node.games / root.games, result))
+    finally:
+        j.close()
+
+    typer.echo("\n=== Summary: best alternative in each position (biggest impact first) ===")
+    for r in sorted(recs, key=lambda r: -r.points_per_100):
+        best, main = r.best, max(r.comparison.candidates, key=lambda c: c.share)
+        where = f"After {r.line} ({r.reach:.0%} of your games):"
+        if best is main or best.gain is None or best.gain <= 0:
+            typer.echo(f"  {where} keep {main.san}, nothing scored better\n")
+            continue
+        if best.clear_gain:
+            label = "✅ confirmed: better beyond the margin of error, twice"
+        else:
+            label = "not proven: could be luck, try `compare --games 2000`"
+        typer.echo(f"  {where} {best.san} instead of {main.san}\n"
+                   f"      {best.gain:+.1%} ± {best.gain_margin:.1%} here = about +{r.points_per_100:.1f} "
+                   f"points per 100 games  [{label}]\n")
+
+
+@app.command()
+def calibrate(
+    usernames: Usernames,
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    model: ModelOpt = "5m",
+):
+    """How well does Maia predict you? Finds your Maia-equivalent rating."""
+    from .calibrate import fit_rating, prediction_accuracy
+    from .players import load_you
+    from .policy.maia3 import Maia3Policy
+
+    db = GameDB()
+    games = db.games(usernames, speeds=parse_tc(tc), source=source)
+    if not games:
+        typer.secho("No matching games stored. Run `openingsim fetch` first.", fg="red", err=True)
+        raise typer.Exit(1)
+    maia = Maia3Policy(model)
+    you, _ = load_you(db, usernames, chess.WHITE, parse_tc(tc), source, maia)
+    typer.echo(f"Your rating: {you.rating} ({you.rating_note})\n")
+
+    fits = fit_rating(games, usernames, maia)
+    best = max(fits, key=lambda f: f.log_likelihood)
+    typer.echo(f"How well Maia predicts your moves at each rating ({len(games)} games):")
+    for f in fits:
+        if f.rating % 200 == 0 or f is best:
+            mark = "  ← best fit" if f is best else ""
+            typer.echo(f"  {f.rating:>5}   guesses your exact move {f.top1:5.1%}{mark}")
+
+    acc = prediction_accuracy(games, usernames, maia, you.rating)
+    if acc:
+        typer.echo(f"\nOpening moves (first 12), tested on your newest 20% of games ({acc.positions} moves),"
+                   f"\nwith habits learned from the older 80%:")
+        typer.echo(f"  Maia alone (at {you.rating}):    {acc.maia.top1:5.1%} guessed exactly")
+        typer.echo(f"  Your habits + Maia:      {acc.habits.top1:5.1%} guessed exactly")
+
+    diff = best.rating - you.rating
+    typer.echo(f"\nMaia plays most like you at {best.rating}, {abs(diff)} points "
+               f"{'above' if diff >= 0 else 'below'} your {you.rating}.")
+    typer.echo("Simulations use your site rating by default. To use the calibrated one instead,"
+               f"\nadd --elo {best.rating} (and shift opponents the same way with --opp-elo).")
+
+
+@app.command()
+def backtest(
+    usernames: Usernames,
+    color: ColorOpt = "white",
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    elo: EloOpt = None,
+    opp_elo: OppEloOpt = None,
+    positions: Annotated[int, typer.Option(help="How many of your most-played positions to test")] = 8,
+    min_games: Annotated[int, typer.Option(help="Only positions you've reached this often")] = 15,
+    games: GamesOpt = 500,
+    until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
+    judge: JudgeOpt = "stockfish",
+    model: ModelOpt = "5m",
+    seed: SeedOpt = 1,
+):
+    """Trust check: simulated score vs your real score in lines you play often."""
+    from .calibrate import backtest as run_backtest
+
+    maia, you, opp, root = _setup(usernames, color, tc, source, None, opp_elo, elo, model)
+    j = _make_judge(judge, maia)
+    try:
+        rows = run_backtest(root, you, opp, j, min_games, positions, games, until_move, seed,
+                            progress=lambda text: typer.echo(f"  simulating {text} ...", err=True))
+    finally:
+        j.close()
+    if not rows:
+        typer.echo("No positions with enough games. Try a lower --min-games.")
+        return
+
+    typer.echo(f"\n{'Line':<34} {'Games':>5}   {'Real score':<13} {'Simulated':<13}")
+    for r in rows:
+        mark = "✓" if r.agrees else "✗"
+        typer.echo(f"{r.line:<34} {r.games:>5}   {r.real:4.0%} ± {r.real_margin:3.0%}    "
+                   f"{r.sim.score:4.0%} ± {r.sim.margin:3.0%}   {mark}")
+    gap = sum(r.sim.score - r.real for r in rows) / len(rows)
+    agree = sum(r.agrees for r in rows)
+    typer.echo(f"\n{agree} of {len(rows)} agree within the margin of error (✓). "
+               f"On average the simulation is {gap:+.1%} vs your real results.")
+    typer.echo("Note: real scores from few games are noisy, so expect rough agreement, not exact.")
+
+
+def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
+    """Load Maia, you and the opponent, and print exactly who plays and at what rating."""
+    from .players import load_opponent, load_you
+    from .policy.maia3 import Maia3Policy
+
+    db = GameDB()
+    your_color = chess.WHITE if check_color(color) == "white" else chess.BLACK
+    speeds = parse_tc(tc)
+    if not db.games(usernames, color=color, speeds=speeds, source=source):
+        typer.secho("No matching games stored. Run `openingsim fetch` first, or check --tc/--color.",
+                    fg="red", err=True)
+        raise typer.Exit(1)
+    maia = Maia3Policy(model)
+    you, root = load_you(db, usernames, your_color, speeds, source, maia, elo)
+    try:
+        opp = load_opponent(db, root, usernames, not your_color, speeds, source, maia,
+                            [opponent] if opponent else None, opp_elo)
+    except ValueError as e:
+        typer.secho(str(e), fg="red", err=True)
+        raise typer.Exit(1)
+
+    for label, side in (("You", you), ("Opponent", opp)):
+        side_color = "White" if side.color == chess.WHITE else "Black"
+        typer.echo(f"{label + ' (' + side_color + '):':<18} {side.name} · rating {side.rating} ({side.rating_note})")
+        typer.echo(f"{'':<18} plays: {side.style_note}")
+    sites = {site for s in (you, opp) for site in ("Chess.com", "Lichess") if site in s.rating_note}
+    if sites == {"Chess.com", "Lichess"}:
+        typer.secho("Warning: you're comparing a Chess.com rating with a Lichess rating. Lichess ratings\n"
+                    "      usually run higher, so this matchup may look more lopsided than it is.\n"
+                    f"      Run `openingsim calibrate {usernames[0]}` and pass --elo to put you on the Lichess scale.",
+                    fg="yellow")
+    elif "Chess.com" in sites:
+        typer.echo("Note: these are Chess.com ratings. Maia was trained on Lichess ratings, which usually\n"
+                   f"      run higher. Run `openingsim calibrate {usernames[0]}` to see your Maia-equivalent rating.")
+    typer.echo()
+    return maia, you, opp, root
+
+
+def _make_judge(name: str, maia):
+    from .judge import MaiaJudge, StockfishJudge
+
+    if name == "stockfish":
+        return StockfishJudge()
+    if name == "maia":
+        return MaiaJudge(maia)
+    raise typer.BadParameter("judge must be stockfish or maia")
+
+
+def _print_comparison(result, indent: str = "") -> None:
+    board = result.board
+    number = f"{board.fullmove_number}{'.' if board.turn == chess.WHITE else '...'}"
+    typer.echo(f"\n{indent}{'Move':<12} {'You play':>8}   {'Your score':<14} {'vs. your usual':<16}")
+    for c in result.candidates:
+        gain = f"{c.gain:+.1%} ± {c.gain_margin:.1%}" if c.gain is not None else "-"
+        mark = " ✅" if c.clear_gain else ""
+        typer.echo(f"{indent}{number + ' ' + c.san:<12} {c.share:>8.0%}   "
+                   f"{c.result.score:5.1%} ± {c.result.margin:.1%}   {gain}{mark}")
+    if result.baseline is not None:
+        typer.echo(f"{indent}Your usual moves score {result.baseline:.1%} ± {result.baseline_margin:.1%}. "
+                   "✅ = better than your usual, beyond the margin of error.")
+    else:
+        typer.echo(f"{indent}You haven't reached this position in your games, so there's no 'usual' to compare.")
+    typer.echo()
 
 
 def _start_board(line: str, fen: str | None) -> chess.Board:

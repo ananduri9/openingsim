@@ -109,9 +109,13 @@ class KeyPosition:
 
     @property
     def line_text(self) -> str:
-        """Standard notation, e.g. '1. e4 e5 2. Nf3'."""
-        parts = [n.label if (n.ply % 2 == 1 or i == 0) else n.san for i, n in enumerate(self.line)]
-        return " ".join(parts) or "(start position)"
+        return line_text(self.line)
+
+
+def line_text(line: list[Node]) -> str:
+    """Standard notation for a path of nodes, e.g. '1. e4 e5 2. Nf3'."""
+    parts = [n.label if (n.ply % 2 == 1 or i == 0) else n.san for i, n in enumerate(line)]
+    return " ".join(parts) or "(start position)"
 
 
 def key_positions(

@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS games (
 );
 CREATE INDEX IF NOT EXISTS games_white ON games(white);
 CREATE INDEX IF NOT EXISTS games_black ON games(black);
+
+-- What each `fetch` downloaded, so re-runs only pull newer games. (We can't just look
+-- at stored games: an opponent's one game vs you doesn't mean we have their history.)
+CREATE TABLE IF NOT EXISTS fetch_log (
+    source   TEXT NOT NULL,
+    username TEXT NOT NULL COLLATE NOCASE,
+    speeds   TEXT NOT NULL,
+    newest   INTEGER NOT NULL,
+    PRIMARY KEY (source, username, speeds)
+);
 """
 
 COLUMNS = [f.name for f in fields(Game)]
@@ -52,11 +62,20 @@ class GameDB:
         self.conn.commit()
         return self.conn.total_changes - before
 
-    def latest_played_at(self, source: str, username: str, speeds: list[str] | None) -> int | None:
-        """Timestamp of the newest stored game, used to only download newer games."""
-        where, args = self._where([username], source=source, speeds=speeds)
-        row = self.conn.execute(f"SELECT MAX(played_at) FROM games WHERE {where}", args).fetchone()
-        return row[0]
+    def last_fetched(self, source: str, username: str, speeds: list[str] | None) -> int | None:
+        """Newest game time from earlier fetches of this user + time controls."""
+        row = self.conn.execute(
+            "SELECT newest FROM fetch_log WHERE source = ? AND username = ? AND speeds = ?",
+            (source, username, _speeds_key(speeds)),
+        ).fetchone()
+        return row[0] if row else None
+
+    def record_fetch(self, source: str, username: str, speeds: list[str] | None, newest: int) -> None:
+        self.conn.execute(
+            "INSERT INTO fetch_log VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET newest = MAX(newest, excluded.newest)",
+            (source, username, _speeds_key(speeds), newest),
+        )
+        self.conn.commit()
 
     def games(
         self,
@@ -88,3 +107,7 @@ class GameDB:
             clauses.append("source = ?")
             args.append(source)
         return " AND ".join(clauses), args
+
+
+def _speeds_key(speeds: list[str] | None) -> str:
+    return ",".join(sorted(speeds)) if speeds else "all"

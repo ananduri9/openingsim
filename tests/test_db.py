@@ -16,5 +16,13 @@ def test_add_and_query(tmp_path):
     assert [g.game_id for g in db.games(["me"], color="black")] == ["b"]
     assert db.games(["me"], speeds=["blitz"]) == []
     assert db.games(["me"])[0].rated is True
-    assert db.latest_played_at("lichess", "me", None) == 5
-    assert db.latest_played_at("chesscom", "me", None) is None
+
+
+def test_fetch_log(tmp_path):
+    db = GameDB(tmp_path / "t.db")
+    db.add_games([make("a", played_at=5)])
+    assert db.last_fetched("lichess", "me", None) is None  # stored games alone don't count
+    db.record_fetch("lichess", "Me", ["rapid"], 5)
+    db.record_fetch("lichess", "me", ["rapid"], 3)  # older mark never moves it back
+    assert db.last_fetched("lichess", "ME", ["rapid"]) == 5
+    assert db.last_fetched("lichess", "me", ["blitz"]) is None

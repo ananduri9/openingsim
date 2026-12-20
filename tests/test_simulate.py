@@ -75,7 +75,7 @@ def test_score_uses_judge_only_for_unfinished_games():
 
 def test_summary_math():
     s = Summary.of([(1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (0.0, 1.0, 0.0)])
-    assert s.white_score == 0.5 and s.win == 0.25 and s.draw == 0.5 and s.loss == 0.25
+    assert s.score == 0.5 and s.win == 0.25 and s.draw == 0.5 and s.loss == 0.25
     assert s.margin > 0
     assert Summary.of([(0.5, 0.0, 0.5)] * 10).margin == 0
 

@@ -84,22 +84,26 @@ def score_games(games: list[SimGame], judge: Judge, white_elo: int, black_elo: i
 
 @dataclass
 class Summary:
+    """Results from one side's point of view (White unless `of(..., color=chess.BLACK)`)."""
+
     games: int
-    white_score: float  # average score for White, 0..1
-    margin: float  # 95% margin of error on white_score
+    score: float  # average score, 0..1
+    margin: float  # 95% margin of error on score
     win: float
     draw: float
     loss: float
 
     @staticmethod
-    def of(wdls: list[WDL]) -> "Summary":
+    def of(wdls: list[WDL], color: chess.Color = chess.WHITE) -> "Summary":
+        if color == chess.BLACK:
+            wdls = [(loss, d, w) for w, d, loss in wdls]
         n = len(wdls)
         scores = [w + 0.5 * d for w, d, _ in wdls]
         mean = sum(scores) / n
         variance = sum((s - mean) ** 2 for s in scores) / max(1, n - 1)
         return Summary(
             games=n,
-            white_score=mean,
+            score=mean,
             margin=1.96 * math.sqrt(variance / n),
             win=sum(w for w, _, _ in wdls) / n,
             draw=sum(d for _, d, _ in wdls) / n,
