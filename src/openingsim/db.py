@@ -8,7 +8,10 @@ from pathlib import Path
 
 from .models import Game
 
-DEFAULT_PATH = Path(os.environ.get("OPENINGSIM_DB", "data/openingsim.db"))
+# Always the project's data/ folder (not the current directory), so the
+# command works from anywhere. Override with OPENINGSIM_DB.
+PROJECT_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_PATH = Path(os.environ.get("OPENINGSIM_DB", PROJECT_DIR / "data" / "openingsim.db"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS games (
