@@ -1,0 +1,26 @@
+[project]
+name = "openingsim"
+version = "0.1.0"
+description = "Personalized chess opening simulator"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "chess>=1.10",
+    "requests>=2.31",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+openingsim = "openingsim.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100

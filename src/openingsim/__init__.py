@@ -1,0 +1,1 @@
+"""Personalized chess opening simulator."""
