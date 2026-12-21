@@ -288,7 +288,7 @@ def compare(
     seed: SeedOpt = 1,
 ):
     """Which move should you play here? Simulates each option and ranks them."""
-    from .compare import candidate_moves, compare_moves
+    from .compare import candidate_moves, compare_moves, save_comparison
 
     board = _start_board(line, fen)
     maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
@@ -304,6 +304,10 @@ def compare(
     finally:
         j.close()
     _print_comparison(result)
+    settings = {"games": games, "until_move": until_move, "judge": judge, "seed": seed}
+    moves = None if fen else [m.uci() for m in board.move_stack]
+    run_id = save_comparison(GameDB(), result, you, opp, _describe(board, line, fen), settings, moves)
+    typer.echo(f"Saved as run #{run_id} (view it with `openingsim ui`).")
 
 
 @app.command()
@@ -330,7 +334,7 @@ def recommend(
     Two steps, to avoid being fooled by luck: a quick check of every candidate, then any
     move that looks better is re-checked with a fresh random seed and more games.
     """
-    from .compare import Recommendation, candidate_moves, compare_moves
+    from .compare import Recommendation, candidate_moves, compare_moves, save_comparison
 
     maia, you, opp, root = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
     spots = [kp for kp in key_positions(root, color, min_games=min_games)
@@ -359,6 +363,8 @@ def recommend(
                 _print_comparison(result, indent="  ")
                 verdict = "confirmed ✅" if result.candidates[0].clear_gain else "not confirmed (probably luck)"
                 typer.echo(f"  Re-check: {verdict}\n")
+            settings = {"games": games, "until_move": until_move, "judge": judge, "seed": seed}
+            save_comparison(GameDB(), result, you, opp, kp.line_text, settings, [n.uci for n in kp.line])
             recs.append(Recommendation(kp.line_text, kp.node.games / root.games, result))
     finally:
         j.close()
@@ -464,23 +470,35 @@ def backtest(
     typer.echo("Note: real scores from few games are noisy, so expect rough agreement, not exact.")
 
 
+@app.command()
+def ui(port: Annotated[int, typer.Option(help="Port for the local web app")] = 8501):
+    """Open the visual app in your browser."""
+    import subprocess
+    import sys
+    import threading
+    import webbrowser
+    from pathlib import Path
+
+    app_path = Path(__file__).parent / "ui" / "app.py"
+    url = f"http://localhost:{port}"
+    typer.echo(f"Starting the app at {url} (Ctrl+C to stop) ...")
+    threading.Timer(3, webbrowser.open, [url]).start()  # headless mode doesn't open it for us
+    # Headless skips Streamlit's first-run email prompt, so this also works without a terminal.
+    subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path), "--server.port", str(port),
+                    "--server.headless", "true", "--server.address", "localhost",
+                    "--browser.gatherUsageStats", "false"], check=False)
+
+
 def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
     """Load Maia, you and the opponent, and print exactly who plays and at what rating."""
-    from .players import load_opponent, load_you
+    from .players import load_sides, rating_warning
     from .policy.maia3 import Maia3Policy
 
-    db = GameDB()
     your_color = chess.WHITE if check_color(color) == "white" else chess.BLACK
-    speeds = parse_tc(tc)
-    if not db.games(usernames, color=color, speeds=speeds, source=source):
-        typer.secho("No matching games stored. Run `openingsim fetch` first, or check --tc/--color.",
-                    fg="red", err=True)
-        raise typer.Exit(1)
     maia = Maia3Policy(model)
-    you, root = load_you(db, usernames, your_color, speeds, source, maia, elo)
     try:
-        opp = load_opponent(db, root, usernames, not your_color, speeds, source, maia,
-                            [opponent] if opponent else None, opp_elo)
+        you, opp, root = load_sides(GameDB(), usernames, your_color, parse_tc(tc), source, maia,
+                                    opponent, opp_elo, elo)
     except ValueError as e:
         typer.secho(str(e), fg="red", err=True)
         raise typer.Exit(1)
@@ -489,15 +507,8 @@ def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
         side_color = "White" if side.color == chess.WHITE else "Black"
         typer.echo(f"{label + ' (' + side_color + '):':<18} {side.name} · rating {side.rating} ({side.rating_note})")
         typer.echo(f"{'':<18} plays: {side.style_note}")
-    sites = {site for s in (you, opp) for site in ("Chess.com", "Lichess") if site in s.rating_note}
-    if sites == {"Chess.com", "Lichess"}:
-        typer.secho("Warning: you're comparing a Chess.com rating with a Lichess rating. Lichess ratings\n"
-                    "      usually run higher, so this matchup may look more lopsided than it is.\n"
-                    f"      Run `openingsim calibrate {usernames[0]}` and pass --elo to put you on the Lichess scale.",
-                    fg="yellow")
-    elif "Chess.com" in sites:
-        typer.echo("Note: these are Chess.com ratings. Maia was trained on Lichess ratings, which usually\n"
-                   f"      run higher. Run `openingsim calibrate {usernames[0]}` to see your Maia-equivalent rating.")
+    if warning := rating_warning(you, opp, usernames[0]):
+        typer.secho(warning, fg="yellow" if warning.startswith("Warning") else None)
     typer.echo()
     return maia, you, opp, root
 

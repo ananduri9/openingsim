@@ -1,7 +1,9 @@
 """SQLite storage for downloaded games, so we never download the same game twice."""
 
+import json
 import os
 import sqlite3
+import time
 from collections.abc import Iterable
 from dataclasses import astuple, fields
 from pathlib import Path
@@ -43,6 +45,16 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     newest   INTEGER NOT NULL,
     PRIMARY KEY (source, username, speeds)
 );
+
+-- Saved simulation results (they take minutes to compute), shown again in the UI.
+CREATE TABLE IF NOT EXISTS runs (
+    id         INTEGER PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    params     TEXT NOT NULL,
+    result     TEXT NOT NULL
+);
 """
 
 COLUMNS = [f.name for f in fields(Game)]
@@ -76,6 +88,35 @@ class GameDB:
             (source, username, _speeds_key(speeds), newest),
         )
         self.conn.commit()
+
+    def save_run(self, kind: str, title: str, params: dict, result: dict) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO runs (created_at, kind, title, params, result) VALUES (?, ?, ?, ?, ?)",
+            (int(time.time() * 1000), kind, title, json.dumps(params), json.dumps(result)),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def run(self, run_id: int) -> dict | None:
+        found = self.runs(run_id=run_id)
+        return found[0] if found else None
+
+    def runs(self, kind: str | None = None, limit: int = 50, run_id: int | None = None) -> list[dict]:
+        """Saved runs, newest first."""
+        sql = "SELECT id, created_at, kind, title, params, result FROM runs WHERE 1=1"
+        args: list = []
+        if kind:
+            sql += " AND kind = ?"
+            args.append(kind)
+        if run_id is not None:
+            sql += " AND id = ?"
+            args.append(run_id)
+        rows = self.conn.execute(sql + " ORDER BY id DESC LIMIT ?", [*args, limit])
+        return [
+            {"id": r[0], "created_at": r[1], "kind": r[2], "title": r[3],
+             "params": json.loads(r[4]), "result": json.loads(r[5])}
+            for r in rows
+        ]
 
     def games(
         self,

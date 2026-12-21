@@ -1,7 +1,7 @@
 # openingsim
 
 Find the chess openings that score best for *you*, by simulating human-like games
-(Maia) and scoring them with Stockfish. Built in phases: **Phases 1–3 are done** (games + opening tree, simulation, personalized advice).
+(Maia) and scoring them with Stockfish. Built in phases: **all four are done** (games + opening tree, simulation, personalized advice, visual app).
 
 ## Setup
 ```
@@ -9,6 +9,14 @@ python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 source .venv/bin/activate
 ```
+
+## Visual app
+```
+openingsim ui        # opens http://localhost:8501 (only reachable from this computer)
+```
+Pages: **My openings** (your tree on a board: drag pieces or click moves), **Compare** (simulate
+your options in the current position), **Sample games** (step through simulated games),
+**Trust check** (rating fit + backtest). Runs from the CLI's `compare`/`recommend` show up too.
 
 ## Usage
 ```
@@ -52,6 +60,7 @@ src/openingsim/
   calibrate.py        rating fit, prediction accuracy, backtest
   simulate.py         play many games from a position, then score them
   judge.py            score unfinished games: Stockfish or Maia
+  ui/                 visual app: app.py (pages), board.py (draggable board), charts.py
   cli.py              commands
 ```
 Run tests with `pytest`.

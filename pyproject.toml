@@ -8,6 +8,7 @@ dependencies = [
     "requests>=2.31",
     "typer>=0.12",
     "torch>=2.4",
+    "streamlit>=1.50",
     # Maia-3 has no PyPI release; pin the exact commit so upstream changes can't break us.
     "maia3 @ git+https://github.com/CSSLab/maia3@1e13597c42d4858b7cfd7cfdae01e297263364b2",
 ]

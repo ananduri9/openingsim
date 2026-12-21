@@ -4,6 +4,7 @@ Later phases reuse this: `Node.children` gives the real move frequencies a
 player (or opponent) uses in each position.
 """
 
+import math
 from dataclasses import dataclass, field
 
 import chess
@@ -32,6 +33,15 @@ class Node:
     def score(self) -> float:
         """Average score from the player's point of view (1 = always wins)."""
         return (self.wins + 0.5 * self.draws) / self.games if self.games else 0.0
+
+    @property
+    def margin(self) -> float:
+        """95% margin of error on `score` (real results from few games are noisy)."""
+        n, s = self.games, self.score
+        if n < 2:
+            return 1.0
+        variance = (self.wins * (1 - s) ** 2 + self.draws * (0.5 - s) ** 2 + self.losses * s ** 2) / (n - 1)
+        return 1.96 * math.sqrt(variance / n)
 
     @property
     def white_to_move(self) -> bool:

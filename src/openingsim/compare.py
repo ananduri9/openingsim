@@ -7,7 +7,7 @@ so "gain" means: how much better you'd do by always playing this move instead.
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 
 import chess
 
@@ -15,6 +15,8 @@ from .judge import Judge
 from .players import Side
 from .policy import MovePolicy
 from .simulate import Summary, play_games, score_games
+
+SAMPLE_GAMES = 5
 
 
 @dataclass
@@ -25,6 +27,7 @@ class Candidate:
     result: Summary  # from your point of view
     gain: float | None = None  # vs your usual moves (None if you've never been here)
     gain_margin: float | None = None
+    samples: list[dict] = field(default_factory=list)  # a few simulated games, for viewing
 
     @property
     def clear_gain(self) -> bool:
@@ -38,6 +41,20 @@ class Comparison:
     candidates: list[Candidate]  # best first
     baseline: float | None  # your expected score with your usual moves
     baseline_margin: float | None
+
+    def to_dict(self) -> dict:
+        """Plain data (JSON-friendly), used to save runs and by the UI."""
+        return {
+            "fen": self.board.fen(),
+            "baseline": self.baseline,
+            "baseline_margin": self.baseline_margin,
+            "candidates": [
+                {"uci": c.move.uci(), "san": c.san, "share": c.share, **asdict(c.result),
+                 "gain": c.gain, "gain_margin": c.gain_margin, "clear_gain": c.clear_gain,
+                 "samples": c.samples}
+                for c in self.candidates
+            ],
+        }
 
 
 def candidate_moves(board: chess.Board, you: Side, maia: MovePolicy, opp_rating: int,
@@ -70,7 +87,12 @@ def compare_moves(
         sims = play_games(start, white.policy, black.policy, white.rating, black.rating,
                           games, until_move, seed)
         wdls = score_games(sims, judge, white.rating, black.rating)
-        results.append(Candidate(move, san, share, Summary.of(wdls, you.color)))
+        samples = [
+            {"moves": [m.uci() for m in g.moves], "end": g.end,
+             "score": Summary.of([wdl], you.color).score}
+            for g, wdl in list(zip(sims, wdls))[:SAMPLE_GAMES]
+        ]
+        results.append(Candidate(move, san, share, Summary.of(wdls, you.color), samples=samples))
 
     baseline = baseline_margin = None
     if any(c.share for c in results):
@@ -99,3 +121,23 @@ class Recommendation:
         """Extra points per 100 games from switching to the best move here."""
         gain = self.best.gain or 0.0
         return 100 * self.reach * max(0.0, gain)
+
+
+def save_comparison(db, comparison: Comparison, you: Side, opponent: Side, line: str,
+                    settings: dict, moves: list[str] | None = None) -> int:
+    """Save a comparison as a run, so the UI can show it again without re-simulating."""
+    color = "White" if you.color == chess.WHITE else "Black"
+    title = f"{you.name} ({color}) · {line} · vs {opponent.name}"
+    params = {
+        "line": line,
+        "moves": moves,  # UCI moves from the start position, if known (lets the UI reopen the line)
+        "you": _side_info(you),
+        "opponent": _side_info(opponent),
+        **settings,
+    }
+    return db.save_run("compare", title, params, comparison.to_dict())
+
+
+def _side_info(side: Side) -> dict:
+    return {"name": side.name, "color": "white" if side.color == chess.WHITE else "black",
+            "rating": side.rating, "rating_note": side.rating_note, "style_note": side.style_note}

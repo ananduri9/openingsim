@@ -26,3 +26,13 @@ def test_fetch_log(tmp_path):
     db.record_fetch("lichess", "me", ["rapid"], 3)  # older mark never moves it back
     assert db.last_fetched("lichess", "ME", ["rapid"]) == 5
     assert db.last_fetched("lichess", "me", ["blitz"]) is None
+
+
+def test_runs(tmp_path):
+    db = GameDB(tmp_path / "t.db")
+    first = db.save_run("compare", "a", {"x": 1}, {"y": [1, 2]})
+    db.save_run("backtest", "b", {}, {})
+    assert [r["title"] for r in db.runs()] == ["b", "a"]  # newest first
+    assert db.runs(kind="compare")[0]["result"] == {"y": [1, 2]}
+    assert db.run(first)["params"] == {"x": 1}
+    assert db.run(999) is None

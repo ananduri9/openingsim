@@ -112,3 +112,29 @@ def _opp_elo(game: Game, usernames: list[str]) -> int | None:
 
 def _name(color: chess.Color) -> str:
     return "white" if color == chess.WHITE else "black"
+
+
+def load_sides(db: GameDB, usernames: list[str], color: chess.Color, speeds, source, maia: MovePolicy,
+               opponent: str | None = None, opp_elo: int | None = None, elo: int | None = None,
+               ) -> tuple[Side, Side, Node]:
+    """You + your opponent for one color. Raises ValueError with a user-facing message."""
+    if not db.games(usernames, color=_name(color), speeds=speeds, source=source):
+        raise ValueError("No matching games stored. Run `openingsim fetch` first, or check the "
+                         "time control / color.")
+    you, root = load_you(db, usernames, color, speeds, source, maia, elo)
+    opp = load_opponent(db, root, usernames, not color, speeds, source, maia,
+                        [opponent] if opponent else None, opp_elo)
+    return you, opp, root
+
+
+def rating_warning(you: Side, opp: Side, username: str) -> str | None:
+    """A plain-English note when ratings come from Chess.com and/or mix sites."""
+    sites = {site for s in (you, opp) for site in ("Chess.com", "Lichess") if site in s.rating_note}
+    if sites == {"Chess.com", "Lichess"}:
+        return ("Warning: you're comparing a Chess.com rating with a Lichess rating. Lichess ratings "
+                "usually run higher, so this matchup may look more lopsided than it is. "
+                f"Run `openingsim calibrate {username}` and pass --elo to put you on the Lichess scale.")
+    if "Chess.com" in sites:
+        return ("Note: these are Chess.com ratings. Maia was trained on Lichess ratings, which usually "
+                f"run higher. Run `openingsim calibrate {username}` to see your Maia-equivalent rating.")
+    return None

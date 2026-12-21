@@ -133,11 +133,5 @@ def backtest(root: Node, you: Side, opponent: Side, judge: Judge, min_games: int
         sims = play_games(board, white.policy, black.policy, white.rating, black.rating,
                           games, until_move, seed)
         summary = Summary.of(score_games(sims, judge, white.rating, black.rating), you.color)
-        rows.append(BacktestRow(text, node.games, node.score, _real_margin(node), summary))
+        rows.append(BacktestRow(text, node.games, node.score, node.margin, summary))
     return rows
-
-
-def _real_margin(node: Node) -> float:
-    n, s = node.games, node.score
-    variance = (node.wins * (1 - s) ** 2 + node.draws * (0.5 - s) ** 2 + node.losses * s ** 2) / max(1, n - 1)
-    return 1.96 * math.sqrt(variance / n)
