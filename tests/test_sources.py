@@ -46,3 +46,9 @@ def test_chesscom_skips_variants():
     raw = json.loads((FIXTURES / "chesscom_sample.json").read_text())["games"][0]
     assert chesscom.parse_game({**raw, "rules": "chess960"}) is None
     assert chesscom.parse_game({**raw, "time_class": "daily"}).speed == "correspondence"
+
+
+def test_color_of_several_accounts():
+    g = lichess.parse_game(json.loads((FIXTURES / "lichess_sample.ndjson").read_text().splitlines()[0]))
+    assert g.color_of("someone", "EricRosen") == "black"
+    assert g.color_of("someone") is None

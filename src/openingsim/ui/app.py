@@ -17,10 +17,10 @@ import streamlit as st
 from openingsim.calibrate import backtest, fit_rating, prediction_accuracy
 from openingsim.compare import candidate_moves, compare_moves, save_comparison
 from openingsim.db import GameDB
-from openingsim.judge import MaiaJudge, StockfishJudge
+from openingsim.judge import open_judge
 from openingsim.players import load_sides, rating_warning
 from openingsim.policy.maia3 import Maia3Policy
-from openingsim.tree import Node, build_tree, key_positions, line_text
+from openingsim.tree import Node, build_tree, key_positions
 from openingsim.ui.board import chessboard
 from openingsim.ui.charts import (
     VERDICTS,
@@ -217,15 +217,12 @@ def compare_page():
         elif st.button("Run simulation", type="primary"):
             moves = candidate_moves(board, you, maia(), opp.rating)
             with st.status(f"Simulating {len(moves)} moves × {games} games ...", expanded=True) as status:
-                judge = StockfishJudge() if judge_name == "stockfish" else MaiaJudge(maia())
-                try:
+                with open_judge(judge_name, maia()) as judge:
                     result = compare_moves(board, you, opp, judge, moves, games, seed=1,
                                            progress=lambda san: status.write(f"simulating {san} ..."))
-                finally:
-                    judge.close()
                 settings_ = {"games": games, "until_move": 30, "judge": judge_name, "seed": 1}
-                run_id = save_comparison(GameDB(), result, you, opp, line_text_of(line()) or "start position",
-                                         settings_, line())
+                text = chess.Board().variation_san(board.move_stack) or "start position"
+                run_id = save_comparison(GameDB(), result, you, opp, text, settings_, line())
                 status.update(label="Done", state="complete")
             st.session_state.run = GameDB().run(run_id)
             st.rerun()
@@ -239,15 +236,6 @@ def compare_page():
     if showing:
         show_run(showing)
     past_runs()
-
-
-def line_text_of(moves: list[str]) -> str:
-    board, nodes = chess.Board(), []
-    for uci in moves:
-        move = chess.Move.from_uci(uci)
-        nodes.append(Node(ply=board.ply() + 1, fen="", san=board.san(move), uci=uci))
-        board.push(move)
-    return line_text(nodes) if nodes else ""
 
 
 def show_run(run: dict) -> None:
@@ -378,12 +366,9 @@ def trust_page():
     if st.button("Run backtest (~1–2 minutes)"):
         you, opp, root = sides(s["usernames"], s["your_color"], s["speeds"], None, None, None)
         with st.status("Simulating your most-played lines ...", expanded=True) as status:
-            judge = StockfishJudge()
-            try:
+            with open_judge("stockfish", maia()) as judge:
                 rows = backtest(root, you, opp, judge, min_games=10, games=500, seed=1,
                                 progress=lambda text: status.write(f"simulating {text} ..."))
-            finally:
-                judge.close()
             status.update(label="Done", state="complete")
         result = {"rows": [asdict(r) | {"agrees": r.agrees} for r in rows]}
         db.save_run("backtest", f"{names[0]} {s['color']} backtest", {"usernames": names, "color": s["color"]}, result)

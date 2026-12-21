@@ -64,3 +64,7 @@ src/openingsim/
   cli.py              commands
 ```
 Run tests with `pytest`.
+
+## Planned / tried
+- Planned: fine-tuning Maia on one player's games, see [docs/fine-tuning.md](docs/fine-tuning.md).
+- Tried, not kept: a "tactical filter" against long-shot blunders, see [docs/tactical-filter.md](docs/tactical-filter.md).

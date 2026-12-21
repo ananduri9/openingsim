@@ -43,6 +43,12 @@ def check_color(color: str) -> str:
     return color
 
 
+def check_judge(name: str) -> str:
+    if name not in ("stockfish", "maia"):
+        raise typer.BadParameter("judge must be stockfish or maia")
+    return name
+
+
 @app.command()
 def fetch(
     source: Annotated[str, typer.Argument(help="lichess or chesscom")],
@@ -94,7 +100,7 @@ def stats(usernames: Usernames, source: SourceOpt = None):
     """Show how many games are stored, per time control and color."""
     groups = defaultdict(list)
     for g in GameDB().games(usernames, source=source):
-        color = next(c for u in usernames if (c := g.color_of(u)))
+        color = g.color_of(*usernames)
         groups[(g.source, g.speed, color)].append(g)
     if not groups:
         typer.echo("No games stored. Run `openingsim fetch` first.")
@@ -212,12 +218,12 @@ def simulate(
     show: Annotated[int, typer.Option(help="How many sample games to print")] = 3,
 ):
     """Play many human-like games from a position and report the expected score."""
-    from .judge import MaiaJudge, StockfishJudge
+    from .judge import JUDGES, open_judge
     from .policy.maia3 import Maia3Policy
     from .simulate import Summary, play_games, score_games
 
-    if judge not in ("stockfish", "maia", "both"):
-        raise typer.BadParameter("judge must be stockfish, maia, or both")
+    if judge != "both":
+        check_judge(judge)
     board = _start_board(line, fen)
     if board.fullmove_number > until_move:
         raise typer.BadParameter(f"the position is already past move {until_move}; raise --until-move")
@@ -228,16 +234,11 @@ def simulate(
     sims = play_games(board, maia, maia, white_elo, black_elo, games, until_move, seed)
     t2 = time.perf_counter()
 
-    judges = {"stockfish": lambda: StockfishJudge(depth), "maia": lambda: MaiaJudge(maia)}
-    names = list(judges) if judge == "both" else [judge]
     summaries, timings = {}, [f"load {t1 - t0:.1f}s", f"play {t2 - t1:.1f}s"]
-    for name in names:
+    for name in JUDGES if judge == "both" else [judge]:
         start = time.perf_counter()
-        j = judges[name]()
-        try:
+        with open_judge(name, maia, depth) as j:
             summaries[name] = Summary.of(score_games(sims, j, white_elo, black_elo))
-        finally:
-            j.close()
         timings.append(f"{name} {time.perf_counter() - start:.1f}s")
 
     typer.echo(f"{games} games from {_describe(board, line, fen)} (White {white_elo} vs Black {black_elo})\n")
@@ -289,6 +290,7 @@ def compare(
 ):
     """Which move should you play here? Simulates each option and ranks them."""
     from .compare import candidate_moves, compare_moves, save_comparison
+    from .judge import open_judge
 
     board = _start_board(line, fen)
     maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
@@ -297,12 +299,9 @@ def compare(
 
     moves = candidate_moves(board, you, maia, opp.rating, top=candidates)
     typer.echo(f"Position: {_describe(board, line, fen)}  ({len(moves)} candidate moves, {games} games each)")
-    j = _make_judge(judge, maia)
-    try:
+    with open_judge(check_judge(judge), maia) as j:
         result = compare_moves(board, you, opp, j, moves, games, until_move, seed,
                                progress=lambda san: typer.echo(f"  simulating {san} ...", err=True))
-    finally:
-        j.close()
     _print_comparison(result)
     settings = {"games": games, "until_move": until_move, "judge": judge, "seed": seed}
     moves = None if fen else [m.uci() for m in board.move_stack]
@@ -335,6 +334,7 @@ def recommend(
     move that looks better is re-checked with a fresh random seed and more games.
     """
     from .compare import Recommendation, candidate_moves, compare_moves, save_comparison
+    from .judge import open_judge
 
     maia, you, opp, root = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
     spots = [kp for kp in key_positions(root, color, min_games=min_games)
@@ -344,8 +344,7 @@ def recommend(
         return
 
     recs = []
-    j = _make_judge(judge, maia)
-    try:
+    with open_judge(check_judge(judge), maia) as j:
         for i, kp in enumerate(spots, 1):
             board = chess.Board(kp.node.fen)
             moves = candidate_moves(board, you, maia, opp.rating, top=candidates)
@@ -366,8 +365,6 @@ def recommend(
             settings = {"games": games, "until_move": until_move, "judge": judge, "seed": seed}
             save_comparison(GameDB(), result, you, opp, kp.line_text, settings, [n.uci for n in kp.line])
             recs.append(Recommendation(kp.line_text, kp.node.games / root.games, result))
-    finally:
-        j.close()
 
     typer.echo("\n=== Summary: best alternative in each position (biggest impact first) ===")
     for r in sorted(recs, key=lambda r: -r.points_per_100):
@@ -446,14 +443,12 @@ def backtest(
 ):
     """Trust check: simulated score vs your real score in lines you play often."""
     from .calibrate import backtest as run_backtest
+    from .judge import open_judge
 
     maia, you, opp, root = _setup(usernames, color, tc, source, None, opp_elo, elo, model)
-    j = _make_judge(judge, maia)
-    try:
+    with open_judge(check_judge(judge), maia) as j:
         rows = run_backtest(root, you, opp, j, min_games, positions, games, until_move, seed,
                             progress=lambda text: typer.echo(f"  simulating {text} ...", err=True))
-    finally:
-        j.close()
     if not rows:
         typer.echo("No positions with enough games. Try a lower --min-games.")
         return
@@ -504,23 +499,13 @@ def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
         raise typer.Exit(1)
 
     for label, side in (("You", you), ("Opponent", opp)):
-        side_color = "White" if side.color == chess.WHITE else "Black"
+        side_color = chess.COLOR_NAMES[side.color].title()
         typer.echo(f"{label + ' (' + side_color + '):':<18} {side.name} · rating {side.rating} ({side.rating_note})")
         typer.echo(f"{'':<18} plays: {side.style_note}")
     if warning := rating_warning(you, opp, usernames[0]):
         typer.secho(warning, fg="yellow" if warning.startswith("Warning") else None)
     typer.echo()
     return maia, you, opp, root
-
-
-def _make_judge(name: str, maia):
-    from .judge import MaiaJudge, StockfishJudge
-
-    if name == "stockfish":
-        return StockfishJudge()
-    if name == "maia":
-        return MaiaJudge(maia)
-    raise typer.BadParameter("judge must be stockfish or maia")
 
 
 def _print_comparison(result, indent: str = "") -> None:

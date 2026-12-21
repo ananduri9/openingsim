@@ -4,7 +4,9 @@ To add one, write a class with this `evaluate` method.
 """
 
 import os
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Protocol
 
 import chess
@@ -13,8 +15,25 @@ import chess.engine
 WDL = tuple[float, float, float]  # White's win, draw, loss probabilities
 
 
+JUDGES = ("stockfish", "maia")
+
+
 class Judge(Protocol):
     def evaluate(self, boards: list[chess.Board], white_elo: int, black_elo: int) -> list[WDL]: ...
+
+    def close(self) -> None: ...
+
+
+@contextmanager
+def open_judge(name: str, maia, depth: int = 12) -> Iterator[Judge]:
+    """`with open_judge("stockfish", maia) as judge: ...` (engines are closed afterwards)."""
+    if name not in JUDGES:
+        raise ValueError(f"judge must be one of: {', '.join(JUDGES)}")
+    judge = StockfishJudge(depth) if name == "stockfish" else MaiaJudge(maia)
+    try:
+        yield judge
+    finally:
+        judge.close()
 
 
 class StockfishJudge:

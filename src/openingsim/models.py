@@ -24,12 +24,12 @@ class Game:
     eco: str | None = None
     opening: str | None = None
 
-    def color_of(self, username: str) -> str | None:
-        """Return "white"/"black" if `username` played this game, else None."""
-        u = username.lower()
-        if self.white.lower() == u:
+    def color_of(self, *usernames: str) -> str | None:
+        """Return "white"/"black" if any of `usernames` played this game, else None."""
+        names = {u.lower() for u in usernames}
+        if self.white.lower() in names:
             return "white"
-        if self.black.lower() == u:
+        if self.black.lower() in names:
             return "black"
         return None
 

@@ -12,9 +12,9 @@ from dataclasses import asdict, dataclass, field
 import chess
 
 from .judge import Judge
-from .players import Side
+from .players import Side, play_matchup
 from .policy import MovePolicy
-from .simulate import Summary, play_games, score_games
+from .simulate import Summary
 
 SAMPLE_GAMES = 5
 
@@ -76,7 +76,6 @@ def compare_moves(
     games: int = 1000, until_move: int = 30, seed: int | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> Comparison:
-    white, black = (you, opponent) if you.color == chess.WHITE else (opponent, you)
     results = []
     for move, share in candidates:
         san = board.san(move)
@@ -84,9 +83,7 @@ def compare_moves(
             progress(san)
         start = board.copy()
         start.push(move)
-        sims = play_games(start, white.policy, black.policy, white.rating, black.rating,
-                          games, until_move, seed)
-        wdls = score_games(sims, judge, white.rating, black.rating)
+        sims, wdls = play_matchup(start, you, opponent, judge, games, until_move, seed)
         samples = [
             {"moves": [m.uci() for m in g.moves], "end": g.end,
              "score": Summary.of([wdl], you.color).score}
@@ -126,8 +123,7 @@ class Recommendation:
 def save_comparison(db, comparison: Comparison, you: Side, opponent: Side, line: str,
                     settings: dict, moves: list[str] | None = None) -> int:
     """Save a comparison as a run, so the UI can show it again without re-simulating."""
-    color = "White" if you.color == chess.WHITE else "Black"
-    title = f"{you.name} ({color}) · {line} · vs {opponent.name}"
+    title = f"{you.name} ({chess.COLOR_NAMES[you.color].title()}) · {line} · vs {opponent.name}"
     params = {
         "line": line,
         "moves": moves,  # UCI moves from the start position, if known (lets the UI reopen the line)
@@ -139,5 +135,5 @@ def save_comparison(db, comparison: Comparison, you: Side, opponent: Side, line:
 
 
 def _side_info(side: Side) -> dict:
-    return {"name": side.name, "color": "white" if side.color == chess.WHITE else "black",
+    return {"name": side.name, "color": chess.COLOR_NAMES[side.color],
             "rating": side.rating, "rating_note": side.rating_note, "style_note": side.style_note}

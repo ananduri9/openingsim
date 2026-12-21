@@ -12,10 +12,10 @@ import chess
 
 from .judge import Judge
 from .models import Game
-from .players import Side
+from .players import Side, play_matchup
 from .policy import MovePolicy
 from .policy.habits import HabitPolicy, habits_from_tree
-from .simulate import Summary, play_games, score_games
+from .simulate import Summary
 from .tree import Node, build_tree, line_text
 
 
@@ -24,8 +24,7 @@ def player_moves(games: list[Game], usernames: list[str], max_ply: int | None = 
     """(position, move the player chose) for the player's moves, most recent games first."""
     out = []
     for game in reversed(games):
-        color = next((c for u in usernames if (c := game.color_of(u))), None)
-        side = chess.WHITE if color == "white" else chess.BLACK
+        side = chess.WHITE if game.color_of(*usernames) == "white" else chess.BLACK
         board = chess.Board()
         for ply, uci in enumerate(game.moves.split()):
             if max_ply is not None and ply >= max_ply:
@@ -75,7 +74,7 @@ def prediction_accuracy(games: list[Game], usernames: list[str], maia: MovePolic
     train, test = games[:split], games[split:]
     habits = {}
     for color in ("white", "black"):
-        played = [g for g in train if any(g.color_of(u) == color for u in usernames)]
+        played = [g for g in train if g.color_of(*usernames) == color]
         side = chess.WHITE if color == "white" else chess.BLACK
         habits |= habits_from_tree(build_tree(played, color, max_ply), side)
 
@@ -123,15 +122,12 @@ def frequent_positions(root: Node, min_games: int, max_ply: int = 16, limit: int
 def backtest(root: Node, you: Side, opponent: Side, judge: Judge, min_games: int = 15,
              positions: int = 8, games: int = 500, until_move: int = 30, seed: int | None = None,
              progress=None) -> list[BacktestRow]:
-    white, black = (you, opponent) if you.color == chess.WHITE else (opponent, you)
     rows = []
     for node, line in frequent_positions(root, min_games, limit=positions):
         text = line_text(line)
         if progress:
             progress(text)
-        board = chess.Board(node.fen)
-        sims = play_games(board, white.policy, black.policy, white.rating, black.rating,
-                          games, until_move, seed)
-        summary = Summary.of(score_games(sims, judge, white.rating, black.rating), you.color)
+        _, wdls = play_matchup(chess.Board(node.fen), you, opponent, judge, games, until_move, seed)
+        summary = Summary.of(wdls, you.color)
         rows.append(BacktestRow(text, node.games, node.score, node.margin, summary))
     return rows
