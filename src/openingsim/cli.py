@@ -383,6 +383,66 @@ def recommend(
 
 
 @app.command()
+def openings(
+    usernames: Usernames,
+    tries: Annotated[list[str] | None, typer.Option("--try", help=(
+        "An opening to try: a name and YOUR moves, e.g. --try 'London: d4 Bf4 e3 Nf3 c3'. Repeat for more. "
+        "Default: your most-played openings from this position."))] = None,
+    color: ColorOpt = "white",
+    line: Annotated[str, typer.Option(help="Start after these moves, e.g. 'e4' to try Black defenses vs 1. e4")] = "",
+    opponent: OpponentOpt = None,
+    opp_elo: OppEloOpt = None,
+    elo: EloOpt = None,
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    games: GamesOpt = 1000,
+    until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
+    judge: JudgeOpt = "stockfish",
+    model: ModelOpt = "5m",
+    seed: SeedOpt = 1,
+):
+    """Which opening should you play? Simulates each one (you stick to its moves) and ranks them."""
+    from .judge import open_judge
+    from .openings import Opening, check_opening, compare_openings, from_history
+
+    board = _start_board(line, None)
+    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    if tries:
+        to_try = [Opening.parse(t) for t in tries]
+    else:
+        played = from_history(GameDB().games(usernames, color=color, speeds=parse_tc(tc), source=source),
+                              you.color, board)
+        if not played:
+            raise typer.BadParameter("not enough of your games from this position to suggest openings; "
+                                     "pass some with --try")
+        typer.echo("Your most-played openings from here:")
+        for p in played:
+            typer.echo(f"  {p.opening.name}: {' '.join(p.opening.moves)}  ({p.games} games, you scored {p.score:.0%})")
+        typer.echo()
+        to_try = [p.opening for p in played]
+    try:
+        for o in to_try:
+            check_opening(o, board, you.color)
+    except ValueError as e:
+        raise typer.BadParameter(str(e))
+
+    typer.echo(f"From {_describe(board, line, None)}: {len(to_try)} openings, {games} games each")
+    with open_judge(check_judge(judge), maia) as j:
+        results, usual = compare_openings(board, you, opp, j, to_try, games, until_move, seed,
+                                          progress=lambda name: typer.echo(f"  simulating {name} ...", err=True))
+
+    w = max(20, *(len(r.name) for r in results)) + 2
+    typer.echo(f"\n{'Opening':<{w}} {'Your score':<14} {'vs. your usual':<16} {'Fully played':>12}")
+    for r in results:
+        mark = " ✅" if r.gain - r.gain_margin > 0 else ""
+        typer.echo(f"{r.name:<{w}} {r.result.score:5.1%} ± {r.result.margin:.1%}   "
+                   f"{r.gain:+.1%} ± {r.gain_margin:.1%}   {r.followed:>11.0%}{mark}")
+    typer.echo(f"{'(your usual moves)':<{w}} {usual.score:5.1%} ± {usual.margin:.1%}")
+    typer.echo("\n✅ = better than how you usually play, beyond the margin of error. 'Fully played' = games "
+               "where the opponent's replies let you play every move of the opening.")
+
+
+@app.command()
 def calibrate(
     usernames: Usernames,
     tc: TcOpt = "rapid",

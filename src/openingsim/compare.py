@@ -7,7 +7,7 @@ so "gain" means: how much better you'd do by always playing this move instead.
 
 import math
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import chess
 
@@ -15,8 +15,6 @@ from .judge import Judge
 from .players import Side, play_matchup
 from .policy import MovePolicy
 from .simulate import Summary
-
-SAMPLE_GAMES = 5
 
 
 @dataclass
@@ -27,7 +25,6 @@ class Candidate:
     result: Summary  # from your point of view
     gain: float | None = None  # vs your usual moves (None if you've never been here)
     gain_margin: float | None = None
-    samples: list[dict] = field(default_factory=list)  # a few simulated games, for viewing
 
     @property
     def clear_gain(self) -> bool:
@@ -50,8 +47,7 @@ class Comparison:
             "baseline_margin": self.baseline_margin,
             "candidates": [
                 {"uci": c.move.uci(), "san": c.san, "share": c.share, **asdict(c.result),
-                 "gain": c.gain, "gain_margin": c.gain_margin, "clear_gain": c.clear_gain,
-                 "samples": c.samples}
+                 "gain": c.gain, "gain_margin": c.gain_margin, "clear_gain": c.clear_gain}
                 for c in self.candidates
             ],
         }
@@ -83,13 +79,8 @@ def compare_moves(
             progress(san)
         start = board.copy()
         start.push(move)
-        sims, wdls = play_matchup(start, you, opponent, judge, games, until_move, seed)
-        samples = [
-            {"moves": [m.uci() for m in g.moves], "end": g.end,
-             "score": Summary.of([wdl], you.color).score}
-            for g, wdl in list(zip(sims, wdls))[:SAMPLE_GAMES]
-        ]
-        results.append(Candidate(move, san, share, Summary.of(wdls, you.color), samples=samples))
+        _, wdls = play_matchup(start, you, opponent, judge, games, until_move, seed)
+        results.append(Candidate(move, san, share, Summary.of(wdls, you.color)))
 
     baseline = baseline_margin = None
     if any(c.share for c in results):

@@ -1,10 +1,9 @@
 """openingsim's visual app. Launch with `openingsim ui`.
 
-Four pages that share one "current position" (st.session_state.line, a list of UCI moves):
+Pages share one "current position" (st.session_state.line, a list of UCI moves):
   My openings  - your opening tree on a board
-  Compare      - simulate your options in the current position
-  Sample games - step through simulated games
-  Trust check  - rating fit and backtest
+  Compare      - simulate your options (next move) in the current position
+  Try openings - simulate whole openings (a series of your moves) against the opponent
 """
 
 from dataclasses import asdict
@@ -14,10 +13,10 @@ import chess
 import pandas as pd
 import streamlit as st
 
-from openingsim.calibrate import backtest, fit_rating, prediction_accuracy
 from openingsim.compare import candidate_moves, compare_moves, save_comparison
 from openingsim.db import GameDB
 from openingsim.judge import open_judge
+from openingsim.openings import Opening, check_opening, compare_openings, from_history
 from openingsim.players import load_sides, rating_warning
 from openingsim.policy.maia3 import Maia3Policy
 from openingsim.tree import Node, build_tree, key_positions
@@ -25,9 +24,7 @@ from openingsim.ui.board import chessboard
 from openingsim.ui.charts import (
     VERDICTS,
     arrow,
-    backtest_chart,
     candidates_chart,
-    rating_fit_chart,
     verdict,
 )
 
@@ -42,8 +39,13 @@ def maia() -> Maia3Policy:
 
 
 @st.cache_data(ttl=300)
+def load_games(usernames: tuple, color: str, speeds: tuple | None) -> list:
+    return GameDB().games(list(usernames), color=color, speeds=list(speeds) if speeds else None)
+
+
+@st.cache_data(ttl=300)
 def load_tree(usernames: tuple, color: str, speeds: tuple | None) -> Node | None:
-    games = GameDB().games(list(usernames), color=color, speeds=list(speeds) if speeds else None)
+    games = load_games(usernames, color, speeds)
     return build_tree(games, color) if games else None
 
 
@@ -55,7 +57,7 @@ def settings() -> dict:
     tc = sb.selectbox("Time control", ["rapid", "blitz", "bullet", "classical", "all"])
     sb.caption("To download new games: `openingsim fetch chesscom <user>` in a terminal.")
     if sb.button("Reload games"):
-        load_tree.clear()
+        st.cache_data.clear()  # games, trees and suggestions
     usernames = tuple(u.strip() for u in names.split(",") if u.strip())
     return {"usernames": usernames, "color": color, "speeds": None if tc == "all" else (tc,),
             "your_color": chess.WHITE if color == "white" else chess.BLACK}
@@ -175,6 +177,38 @@ def sides(usernames, your_color, speeds, opponent, opp_elo, elo):
                       maia(), opponent, opp_elo, elo)
 
 
+def matchup_controls(s: dict, games_label: str):
+    """Opponent, ratings, games and judge pickers + who plays at what rating. Returns
+    (you, opponent, games, judge name); stops the page if the opponent can't be loaded."""
+    mode = st.radio("Opponent", ["My real opponents", "A specific player", "A typical player (Maia)"],
+                    help="Real opponents = the moves people actually played against you.")
+    opponent = {"My real opponents": None, "A typical player (Maia)": "maia"}.get(mode)
+    if mode == "A specific player":
+        opponent = st.text_input("Their username", placeholder="e.g. mihburkov") or None
+        st.caption("Download their games first: `openingsim fetch lichess <user> --tc rapid`.")
+    c1, c2 = st.columns(2)
+    elo = c1.number_input("Your rating (blank = from your games)", value=None, step=50)
+    opp_elo = c2.number_input("Their rating (blank = from games)", value=None, step=50)
+    games = st.select_slider(games_label, [250, 500, 1000, 2000], value=1000,
+                             help="More games = smaller margin of error, but slower (~25s per 1000).")
+    judge_name = st.radio("Judge for unfinished games", ["stockfish", "maia"], horizontal=True)
+
+    if mode == "A specific player" and not opponent:
+        st.stop()
+    try:
+        you, opp, _ = sides(s["usernames"], s["your_color"], s["speeds"], opponent,
+                            int(opp_elo) if opp_elo else None, int(elo) if elo else None)
+    except ValueError as e:
+        st.error(str(e))
+        st.stop()
+    for label, side in (("You", you), ("Opponent", opp)):
+        st.markdown(f"**{label}:** {side.name} · rating **{side.rating}** ({side.rating_note})  \n"
+                    f"plays: {side.style_note}")
+    if warning := rating_warning(you, opp, s["usernames"][0]):
+        (st.warning if warning.startswith("Warning") else st.info)(warning)
+    return you, opp, games, judge_name
+
+
 def compare_page():
     s = settings()
     st.title("Compare my options")
@@ -185,33 +219,7 @@ def compare_page():
     left, right = st.columns([1.05, 1], gap="large")
 
     with right:
-        mode = st.radio("Opponent", ["My real opponents", "A specific player", "A typical player (Maia)"],
-                        help="Real opponents = the moves people actually played against you.")
-        opponent = {"My real opponents": None, "A typical player (Maia)": "maia"}.get(mode)
-        if mode == "A specific player":
-            opponent = st.text_input("Their username", placeholder="e.g. mihburkov") or None
-            st.caption("Download their games first: `openingsim fetch lichess <user> --tc rapid`.")
-        c1, c2 = st.columns(2)
-        elo = c1.number_input("Your rating (blank = from your games)", value=None, step=50)
-        opp_elo = c2.number_input("Their rating (blank = from games)", value=None, step=50)
-        games = st.select_slider("Games per move", [250, 500, 1000, 2000], value=1000,
-                                 help="More games = smaller margin of error, but slower (~25s per 1000).")
-        judge_name = st.radio("Judge for unfinished games", ["stockfish", "maia"], horizontal=True)
-
-        if mode == "A specific player" and not opponent:
-            st.stop()
-        try:
-            you, opp, _ = sides(s["usernames"], s["your_color"], s["speeds"], opponent,
-                                int(opp_elo) if opp_elo else None, int(elo) if elo else None)
-        except ValueError as e:
-            st.error(str(e))
-            st.stop()
-        for label, side in (("You", you), ("Opponent", opp)):
-            st.markdown(f"**{label}:** {side.name} · rating **{side.rating}** ({side.rating_note})  \n"
-                        f"plays: {side.style_note}")
-        if warning := rating_warning(you, opp, s["usernames"][0]):
-            (st.warning if warning.startswith("Warning") else st.info)(warning)
-
+        you, opp, games, judge_name = matchup_controls(s, "Games per move")
         if board.turn != you.color:
             st.info("It's your opponent's move here. Drag their reply on the board to get to your move.")
         elif st.button("Run simulation", type="primary"):
@@ -235,7 +243,7 @@ def compare_page():
 
     if showing:
         show_run(showing)
-    past_runs()
+    past_runs("compare", "run")
 
 
 def show_run(run: dict) -> None:
@@ -257,141 +265,116 @@ def show_run(run: dict) -> None:
         st.markdown(f"Your usual moves score **{res['baseline']:.1%} ± {res['baseline_margin']:.1%}**. "
                     "A move is only *better* if it beats that by more than the margin of error; "
                     "with 1000 games, differences under ~3% are usually luck.")
-    if st.button("Watch sample games →"):
-        st.switch_page(PAGES["samples"])
 
 
-def past_runs() -> None:
-    runs = GameDB().runs(kind="compare", limit=30)
+def past_runs(kind: str, state_key: str) -> None:
+    """Saved runs of this kind; clicking one shows it again (and jumps to its position)."""
+    runs = GameDB().runs(kind=kind, limit=30)
     if not runs:
         return
     with st.expander(f"Past runs ({len(runs)})"):
         for r in runs:
             when = datetime.fromtimestamp(r["created_at"] / 1000)
             if st.button(f"{when:%b %d %H:%M} · {r['title']}", key=f"run{r['id']}", type="tertiary"):
-                st.session_state.run = r
+                st.session_state[state_key] = r
                 if r["params"].get("moves") is not None:
                     set_line(r["params"]["moves"])
                 st.rerun()
 
 
-# ---- page 3: sample games -----------------------------------------------------
+# ---- page 3: try whole openings -------------------------------------------------
 
-def samples_page():
+@st.cache_data(ttl=300)
+def suggested_openings(usernames: tuple, color: str, speeds: tuple | None, moves: tuple) -> list[dict]:
+    """Your most-played openings from this position (as plain dicts, so they can be cached)."""
+    start = chess.Board()
+    for uci in moves:
+        start.push_uci(uci)
+    played = from_history(load_games(usernames, color, speeds), chess.WHITE if color == "white" else chess.BLACK,
+                          start)
+    return [{"text": f"{p.opening.name}: {' '.join(p.opening.moves)}", "games": p.games, "score": p.score}
+            for p in played]
+
+
+EXAMPLES = {
+    "white": "London: d4 Bf4 e3 Nf3 c3\nQueen's Gambit: d4 c4 Nc3\nItalian: e4 Nf3 Bc4",
+    "black": "Caro-Kann: c6 d5\nSicilian: c5 d6 Nf6\nKing's Indian: Nf6 g6 Bg7 d6",
+}
+
+
+def try_openings_page():
     s = settings()
-    st.title("Sample games")
-    run = st.session_state.get("run") or next(iter(GameDB().runs(kind="compare", limit=1)), None)
-    if not run:
-        st.info("Run a comparison first (Compare page); its sample games show up here.")
-        return
-    st.caption(run["title"])
-    cands = run["result"]["candidates"]
-    c1, c2 = st.columns([2, 1])
-    pick = c1.radio("Move", [c["san"] for c in cands], horizontal=True)
-    cand = next(c for c in cands if c["san"] == pick)
-    number = c2.selectbox("Game", range(1, len(cand["samples"]) + 1), format_func=lambda i: f"Game {i}")
-    game = cand["samples"][number - 1]
-
-    start = chess.Board(run["result"]["fen"])
-    start.push_uci(cand["uci"])
-    total = len(game["moves"])
-    key = f"ply-{run['id']}-{pick}-{number}"
-    st.session_state.setdefault(key, 0)
-    nav = st.container(horizontal=True)
-    if nav.button("◀◀"):
-        st.session_state[key] = 0
-    if nav.button("◀"):
-        st.session_state[key] = max(0, st.session_state[key] - 1)
-    if nav.button("▶"):
-        st.session_state[key] = min(total, st.session_state[key] + 1)
-    if nav.button("▶▶"):
-        st.session_state[key] = total
-    ply = st.slider("Move", 0, total, key=key)
-
-    board = start.copy()
-    for uci in game["moves"][:ply]:
-        board.push_uci(uci)
+    st.title("Try whole openings")
+    st.caption("Each opening is a list of *your* moves. In every simulated game you play them in order "
+               "while they're legal; your opponent replies the way they really do, then both of you play "
+               "as usual. Starts from the position on the board (e.g. after 1. e4 to try Black defenses).")
+    breadcrumbs()
+    board = current_board()
+    run = st.session_state.get("openings_run")
     left, right = st.columns([1.05, 1], gap="large")
-    with left:
-        chessboard(board, flipped=s["color"] == "black", draggable=False, key="sample-board")
+
     with right:
-        if game["end"] == "move limit":
-            ended = (f"stopped at move {run['params']['until_move']} and judged by {run['params']['judge']}: "
-                     f"your expected score **{game['score']:.0%}**")
+        mine = suggested_openings(s["usernames"], s["color"], s["speeds"], tuple(line()))
+        default = "\n".join(m["text"] for m in mine) or EXAMPLES[s["color"]]
+        text = st.text_area("Openings to try (one per line: name, colon, your moves)", value=default,
+                            height=130, key=f"openings-{s['usernames']}-{s['color']}-{'.'.join(line())}")
+        if mine:
+            st.caption("Filled in with your most-played openings from here: " + " · ".join(
+                f"{m['text'].split(':')[0]} ({m['games']} games, you scored {m['score']:.0%})" for m in mine)
+                + ". Edit or add lines to try others.")
         else:
-            ended = f"{game['end']}, " + {1.0: "you won", 0.0: "you lost"}.get(game["score"], "draw")
-        st.markdown(f"**How it ended:** {ended}")
-        first = chess.Board(run["result"]["fen"])
-        moves = [chess.Move.from_uci(u) for u in [cand["uci"], *game["moves"]]]
-        st.markdown(first.variation_san(moves))
+            st.caption("Not enough of your games from this position to suggest openings, so these are examples.")
+        you, opp, games, judge_name = matchup_controls(s, "Games per opening")
+        to_try = [Opening.parse(t) for t in text.splitlines() if t.strip()]
+        try:
+            for o in to_try:
+                check_opening(o, board, you.color)
+        except ValueError as e:
+            st.error(str(e))
+            st.stop()
+        if st.button(f"Run simulation ({len(to_try)} openings + your usual moves)", type="primary"):
+            with st.status(f"Simulating {len(to_try) + 1} × {games} games ...", expanded=True) as status:
+                with open_judge(judge_name, maia()) as judge:
+                    results, usual = compare_openings(board, you, opp, judge, to_try, games, seed=1,
+                                                      progress=lambda n: status.write(f"simulating {n} ..."))
+                status.update(label="Done", state="complete")
+            start = chess.Board().variation_san(board.move_stack) or "start position"
+            title = f"{you.name} ({s['color'].title()}) · from {start} · vs {opp.name}"
+            params = {"games": games, "judge": judge_name, "moves": line(), "you": you.name, "opponent": opp.name}
+            result = {"usual": asdict(usual), "openings": [asdict(r) for r in results]}
+            run_id = GameDB().save_run("openings", title, params, result)
+            st.session_state.openings_run = GameDB().run(run_id)
+            st.rerun()
+
+    with left:
+        board_with_moves(board, [], flipped=s["color"] == "black", key="openings-try-board")
+
+    if run:
+        show_openings_run(run)
+    past_runs("openings", "openings_run")
 
 
-# ---- page 4: trust check ------------------------------------------------------
-
-def trust_page():
-    s = settings()
-    st.title("Trust check")
-    db = GameDB()
-    names = list(s["usernames"])
-    speeds = list(s["speeds"]) if s["speeds"] else None
-
-    st.subheader("How well does Maia predict you?")
-    saved = _latest(db, "calibrate", names, None)
-    if st.button("Run rating fit (~30 seconds)"):
-        with st.spinner("Testing Maia at each rating on your moves ..."):
-            games = db.games(names, speeds=speeds)
-            you, _, _ = sides(s["usernames"], chess.WHITE, s["speeds"], None, None, None)
-            fits = fit_rating(games, names, maia())
-            acc = prediction_accuracy(games, names, maia(), you.rating)
-            result = {"fits": [asdict(f) for f in fits], "accuracy": asdict(acc) if acc else None,
-                      "rating": you.rating, "rating_note": you.rating_note}
-            db.save_run("calibrate", f"{names[0]} rating fit", {"usernames": names}, result)
-            saved = result
-    if saved:
-        best = max(saved["fits"], key=lambda f: f["log_likelihood"])["rating"]
-        st.altair_chart(rating_fit_chart(saved["fits"], best, saved["rating"]), width="stretch")
-        st.markdown(f"Maia plays most like you at **{best}**. Your site rating is **{saved['rating']}** "
-                    f"({saved['rating_note']}). Simulations use your site rating unless you enter "
-                    f"another one on the Compare page.")
-        if acc := saved["accuracy"]:
-            c1, c2 = st.columns(2)
-            c1.metric("Maia alone guesses your opening move", f"{acc['maia']['top1']:.0%}")
-            c2.metric("With your habits", f"{acc['habits']['top1']:.0%}",
-                      delta=f"{acc['habits']['top1'] - acc['maia']['top1']:+.0%}")
-            st.caption(f"Tested on your newest 20% of games ({acc['positions']} opening moves); "
-                       "habits learned from the older 80%.")
-
-    st.subheader(f"Simulated vs real results ({s['color']})")
-    saved = _latest(db, "backtest", names, s["color"])
-    if st.button("Run backtest (~1–2 minutes)"):
-        you, opp, root = sides(s["usernames"], s["your_color"], s["speeds"], None, None, None)
-        with st.status("Simulating your most-played lines ...", expanded=True) as status:
-            with open_judge("stockfish", maia()) as judge:
-                rows = backtest(root, you, opp, judge, min_games=10, games=500, seed=1,
-                                progress=lambda text: status.write(f"simulating {text} ..."))
-            status.update(label="Done", state="complete")
-        result = {"rows": [asdict(r) | {"agrees": r.agrees} for r in rows]}
-        db.save_run("backtest", f"{names[0]} {s['color']} backtest", {"usernames": names, "color": s["color"]}, result)
-        saved = result
-    if saved and saved["rows"]:
-        rows = saved["rows"]
-        st.altair_chart(backtest_chart(rows), width="stretch")
-        agree = sum(r["agrees"] for r in rows)
-        st.markdown(f"**{agree} of {len(rows)}** lines agree within the margin of error. Real scores from "
-                    "few games are noisy (wide blue ranges), so look for rough agreement.")
-        st.dataframe(pd.DataFrame([{
-            "Line": r["line"], "Games": r["games"],
-            "Real": f"{r['real']:.0%} ± {r['real_margin']:.0%}",
-            "Simulated": f"{r['sim']['score']:.0%} ± {r['sim']['margin']:.0%}",
-            "Agree?": "yes" if r["agrees"] else "no",
-        } for r in rows]), hide_index=True)
-
-
-def _latest(db: GameDB, kind: str, usernames: list[str], color: str | None) -> dict | None:
-    for r in db.runs(kind=kind, limit=20):
-        if r["params"].get("usernames") == usernames and r["params"].get("color") == color:
-            return r["result"]
-    return None
+def show_openings_run(run: dict) -> None:
+    res, usual = run["result"], run["result"]["usual"]
+    st.subheader("Results")
+    st.caption(f"{run['title']} · {run['params']['games']} games per opening · judged by "
+               f"{run['params']['judge']} · {datetime.fromtimestamp(run['created_at'] / 1000):%b %d %H:%M}")
+    rows = [{"san": r["name"], **r["result"], "gain": r["gain"], "gain_margin": r["gain_margin"]}
+            for r in res["openings"]]
+    st.altair_chart(candidates_chart(rows, usual["score"]), width="stretch")
+    st.dataframe(pd.DataFrame([{
+        "Opening": r["name"], "Your moves": " ".join(r["moves"]),
+        "Your score": f"{r['result']['score']:.1%} ± {r['result']['margin']:.1%}",
+        "vs. your usual": f"{r['gain']:+.1%} ± {r['gain_margin']:.1%}",
+        "Verdict": VERDICTS[verdict(r["gain"], r["gain_margin"])],
+        "Fully played": r["followed"],
+        "W / D / L": f"{r['result']['win']:.0%} / {r['result']['draw']:.0%} / {r['result']['loss']:.0%}",
+    } for r in res["openings"]]), hide_index=True, column_config={
+        "Fully played": st.column_config.ProgressColumn(
+            format="percent", min_value=0, max_value=1,
+            help="Games where the opponent's replies let you play every move of the opening")})
+    st.markdown(f"Playing as you usually do scores **{usual['score']:.1%} ± {usual['margin']:.1%}** "
+                "(dashed line). An opening is only *better* if it beats that by more than the margin of error.")
 
 
 # ---- navigation -----------------------------------------------------------------
@@ -399,7 +382,6 @@ def _latest(db: GameDB, kind: str, usernames: list[str], color: str | None) -> d
 PAGES = {
     "openings": st.Page(openings_page, title="My openings", icon=":material/account_tree:", default=True),
     "compare": st.Page(compare_page, title="Compare", icon=":material/compare_arrows:"),
-    "samples": st.Page(samples_page, title="Sample games", icon=":material/play_circle:"),
-    "trust": st.Page(trust_page, title="Trust check", icon=":material/verified:"),
+    "openings_try": st.Page(try_openings_page, title="Try openings", icon=":material/route:"),
 }
 st.navigation(list(PAGES.values())).run()
