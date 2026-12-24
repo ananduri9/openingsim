@@ -46,6 +46,10 @@ source .venv/bin/activate              # in each new terminal
 ```
 The Maia-3 model (21 MB) downloads automatically the first time it's needed.
 
+**GPU trouble?** If an NVIDIA GPU crashes mid-run (`CUDA error: ...`), openingsim switches to the
+CPU, which is slower, and says so in the terminal. To skip the GPU entirely, set
+`OPENINGSIM_DEVICE=cpu` before starting (Windows PowerShell: `$env:OPENINGSIM_DEVICE="cpu"`).
+
 ## Quick start
 
 ```bash

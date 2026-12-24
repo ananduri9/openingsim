@@ -4,6 +4,10 @@ https://github.com/CSSLab/maia3 (AGPL-3.0). Maia-3 only documents a UCI engine,
 so we call its model directly to score many boards in one batch.
 """
 
+import os
+import threading
+import warnings
+
 import chess
 import numpy as np
 import torch
@@ -18,6 +22,8 @@ MAX_CACHE = 500_000
 
 
 def best_device() -> str:
+    if device := os.environ.get("OPENINGSIM_DEVICE"):  # e.g. "cpu", to avoid a misbehaving GPU
+        return device
     if torch.backends.mps.is_available():
         return "mps"  # Apple GPU
     if torch.cuda.is_available():
@@ -45,16 +51,23 @@ class Maia3Policy:
         # Same position + same ratings always gives the same answer, so remember answers.
         # Early in simulations most games share positions, so this saves a lot of work.
         self.cache: dict[tuple, tuple[MoveProbs, WDL]] = {}
+        self.max_cache = MAX_CACHE
+        self._lock = threading.Lock()  # the app shares one policy between browser sessions
 
     def predict(self, boards: list[chess.Board], elos: list[tuple[int, int]]) -> list[MoveProbs]:
         return [probs for probs, _ in self.evaluate(boards, elos)]
 
     def evaluate(self, boards: list[chess.Board], elos: list[tuple[int, int]]) -> list[tuple[MoveProbs, WDL]]:
         """Move probabilities plus Maia's win/draw/loss estimate, for the side to move."""
+        with self._lock:
+            return self._evaluate(boards, elos)
+
+    def _evaluate(self, boards: list[chess.Board], elos: list[tuple[int, int]]) -> list[tuple[MoveProbs, WDL]]:
         keys = [(b.epd(), e[0], e[1]) for b, e in zip(boards, elos)]
         todo = {k: (b, e) for k, b, e in zip(keys, boards, elos) if k not in self.cache}
-        if len(self.cache) + len(todo) > MAX_CACHE:
+        if len(self.cache) + len(todo) > self.max_cache:  # full: start over (and redo this whole batch)
             self.cache.clear()
+            todo = dict(zip(keys, zip(boards, elos)))
 
         items = list(todo.items())
         for start in range(0, len(items), self.batch_size):
@@ -73,6 +86,22 @@ class Maia3Policy:
         for row, idx in enumerate(indices):
             masks[row, idx] = True
 
+        try:
+            probs, values = self._forward(tokens, elos, masks)
+        except RuntimeError as error:  # includes torch.AcceleratorError
+            if not self.device.startswith("cuda"):
+                raise
+            self._switch_to_cpu(error)
+            probs, values = self._forward(tokens, elos, masks)
+
+        results = []
+        for row, (moves, idx, (loss, draw, win)) in enumerate(zip(legal, indices, values)):
+            move_probs = dict(zip(moves, probs[row, idx].tolist()))
+            results.append((move_probs, (win, draw, loss)))
+        return results
+
+    def _forward(self, tokens: np.ndarray, elos: list[tuple[int, int]], masks: np.ndarray):
+        """Run the network: move probabilities and [loss, draw, win] for each board."""
         move_logits, value_logits, _ = self.model(
             torch.from_numpy(tokens).to(self.device),
             torch.tensor([e[0] for e in elos], dtype=torch.long, device=self.device),
@@ -80,13 +109,20 @@ class Maia3Policy:
         )
         masks_t = torch.from_numpy(masks).to(self.device)
         probs = torch.softmax(move_logits.float().masked_fill(~masks_t, float("-inf")), dim=-1).cpu().numpy()
-        values = torch.softmax(value_logits.float(), dim=-1).cpu().tolist()  # [loss, draw, win]
+        values = torch.softmax(value_logits.float(), dim=-1).cpu().tolist()
+        return probs, values
 
-        results = []
-        for row, (moves, idx, (loss, draw, win)) in enumerate(zip(legal, indices, values)):
-            move_probs = dict(zip(moves, probs[row, idx].tolist()))
-            results.append((move_probs, (win, draw, loss)))
-        return results
+    def _switch_to_cpu(self, error: RuntimeError) -> None:
+        """After a CUDA crash the GPU is unusable until the program restarts, so carry on
+        without it. Reload the model from disk: its GPU copy can't be read any more."""
+        warnings.warn(
+            f"The GPU failed, so Maia now runs on the CPU (slower). Restart to try the GPU again, "
+            f"or set OPENINGSIM_DEVICE=cpu to always skip it. GPU error: {error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        self.device = self.cfg.device = "cpu"
+        self.model = load_model(self.cfg)
 
 
 def _maia_uci(board: chess.Board, move: chess.Move) -> str:
