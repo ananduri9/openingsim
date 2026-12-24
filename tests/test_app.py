@@ -46,3 +46,21 @@ def test_settings_stick_across_pages_and_visits(new_visit):
         assert app.sidebar.radio[0].value == "black"
     assert new_visit().sidebar.text_input[0].value == "tuck"
     assert len(titles) == len(PAGES)  # really visited every page
+
+
+def test_picking_openings_with_chips(new_visit):
+    app = new_visit()
+    app.sidebar.text_input[0].set_value("tuck").run()
+    app.session_state["line"] = ["d2d4", "d7d5"]  # used to fail here: the London example starts with d4
+    go(app, "try_openings_page")
+    assert not app.error or "legal" not in app.error[0].value
+    popular = app.button_group[0]
+    popular.set_value(["London: Bf4 e3 Nf3 c3"]).run()
+    app.main.text_input[0].set_value("Mine: c4 Nc3").run()
+    assert not app.exception
+    assert [g.value for g in app.button_group] == [["London: Bf4 e3 Nf3 c3"], ["Mine: c4 Nc3"]]
+    app.main.text_input[0].set_value("Oops: Ke5").run()
+    assert "Ke5" in app.error[0].value
+    go(app, "accuracy_page")
+    go(app, "try_openings_page")  # still picked after visiting another page
+    assert [g.value for g in app.button_group] == [["London: Bf4 e3 Nf3 c3"], ["Mine: c4 Nc3"]]

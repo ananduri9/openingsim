@@ -464,7 +464,7 @@ def openings(
 ):
     """Which opening should you play? Simulates each one (you stick to its moves) and ranks them."""
     from .judge import open_judge
-    from .openings import Opening, check_opening, compare_openings, from_history
+    from .openings import Opening, compare_openings, fit_to_position, from_history
 
     board = _start_board(line, None)
     maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model, period)
@@ -482,8 +482,7 @@ def openings(
         typer.echo()
         to_try = [p.opening for p in played]
     try:
-        for o in to_try:
-            check_opening(o, board, you.color)
+        to_try = [fit_to_position(o, board, you.color) for o in to_try]
     except ValueError as e:
         raise typer.BadParameter(str(e))
 

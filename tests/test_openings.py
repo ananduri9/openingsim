@@ -7,9 +7,11 @@ from openingsim.openings import (
     OpeningPolicy,
     check_opening,
     compare_openings,
+    fit_to_position,
     from_history,
 )
 from openingsim.players import Side
+from openingsim.popular import BLACK, WHITE, popular_openings
 from openingsim.simulate import play_games
 
 
@@ -103,3 +105,52 @@ def test_from_history():
     after_e4 = chess.Board()
     after_e4.push_san("e4")
     assert from_history(games, chess.BLACK, after_e4, moves=2, min_games=1)[0].opening.moves == ["e5", "Nc6"]
+
+
+def after(sans: str) -> chess.Board:
+    board = chess.Board()
+    for san in sans.split():
+        board.push_san(san)
+    return board
+
+
+def test_same_moves_in_another_order_are_one_opening():
+    games = [_game("d4 d5 c4 e6 Nc3")] * 4 + [_game("c4 e6 d4 d5 Nc3")] * 3
+    played = from_history(games, chess.WHITE, chess.Board())
+    assert [(p.opening.moves, p.games) for p in played] == [(["d4", "c4", "Nc3"], 7)]
+
+
+def test_fit_drops_moves_already_played():
+    assert fit_to_position(LONDON, chess.Board(), chess.WHITE) == LONDON
+    assert fit_to_position(LONDON, after("d4 d5"), chess.WHITE).moves == ["Bf4", "e3", "Nf3", "c3"]
+    with pytest.raises(ValueError, match="1. e4 e5"):  # says where it was starting from
+        fit_to_position(Opening("bad", ["e4", "Bf5"]), after("e4 e5"), chess.WHITE)
+    with pytest.raises(ValueError, match="add your moves"):
+        fit_to_position(Opening.parse("London:"), chess.Board(), chess.WHITE)
+
+
+@pytest.mark.parametrize("side,entries", [(chess.WHITE, WHITE), (chess.BLACK, BLACK)])
+def test_every_popular_opening_is_playable(side, entries):
+    for p in entries:
+        # Play it out against the replies it's meant for, then let the opponent pass.
+        board, mine, theirs = chess.Board(), p.moves.split(), p.vs.split()
+        while mine:
+            if board.turn == side:
+                board.push_san(mine.pop(0))
+            elif theirs:
+                board.push_san(theirs.pop(0))
+            else:
+                board.push(chess.Move.null())
+
+
+def test_popular_openings_fit_the_position():
+    def names(sans, side):
+        return {o.name for o in popular_openings(after(sans), side)}
+
+    assert {"London", "Italian"} <= names("", chess.WHITE)
+    assert "Alapin" not in names("", chess.WHITE)  # only once they've played the Sicilian
+    assert names("e4 c5", chess.WHITE) == {"Open Sicilian", "Alapin", "Closed Sicilian"}
+    london = next(o for o in popular_openings(after("d4 d5"), chess.WHITE) if o.name == "London")
+    assert london.moves == ["Bf4", "e3", "Nf3", "c3"]
+    assert "Caro-Kann" in names("e4", chess.BLACK) and "Slav" not in names("e4", chess.BLACK)
+    assert "Slav" in names("d4", chess.BLACK) and "Caro-Kann" not in names("d4", chess.BLACK)

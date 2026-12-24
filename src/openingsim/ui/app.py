@@ -8,6 +8,7 @@ Pages share one "current position" (st.session_state.line, a list of UCI moves):
   Accuracy     - how well the app predicts your moves
 """
 
+import inspect
 from dataclasses import asdict
 from datetime import datetime
 
@@ -20,9 +21,10 @@ from openingsim.compare import candidate_moves, compare_moves, save_comparison
 from openingsim.db import GameDB, period_start
 from openingsim.judge import EngineMissing, StockfishJudge, open_judge
 from openingsim.mistakes import MIN_TIMES, SCAN_DEPTH, scan
-from openingsim.openings import Opening, check_opening, compare_openings, from_history
+from openingsim.openings import Opening, compare_openings, fit_to_position, from_history
 from openingsim.players import load_sides, load_you, rating_warning
 from openingsim.policy.maia3 import Maia3Policy
+from openingsim.popular import popular_openings
 from openingsim.tree import Node, build_tree, key_positions
 from openingsim.ui.board import chessboard
 from openingsim.ui.charts import (
@@ -311,21 +313,90 @@ def past_runs(kind: str, state_key: str) -> None:
 
 @st.cache_data(ttl=300)
 def suggested_openings(usernames: tuple, color: str, speeds: tuple | None, period: str,
-                       moves: tuple) -> list[dict]:
-    """Your most-played openings from this position (as plain dicts, so they can be cached)."""
+                       moves: tuple) -> tuple[dict[str, str], bool]:
+    """Your most-played openings from this position, as {"name: moves": chip label}, and whether
+    we had to look at older games than `period` to find any."""
     start = chess.Board()
     for uci in moves:
         start.push_uci(uci)
-    played = from_history(load_games(usernames, color, speeds, period), chess.WHITE if color == "white" else chess.BLACK,
-                          start)
-    return [{"text": f"{p.opening.name}: {' '.join(p.opening.moves)}", "games": p.games, "score": p.score}
-            for p in played]
+    side = chess.WHITE if color == "white" else chess.BLACK
+    for games_from in dict.fromkeys((period, "all")):
+        played = from_history(load_games(usernames, color, speeds, games_from), side, start)
+        if played:
+            break
+    return {opening_text(p.opening): f"{p.opening.name} · {p.games} games, scored {p.score:.0%}"
+            for p in played}, bool(played) and games_from != period
 
 
-EXAMPLES = {
-    "white": "London: d4 Bf4 e3 Nf3 c3\nQueen's Gambit: d4 c4 Nc3\nItalian: e4 Nf3 Bc4",
-    "black": "Caro-Kann: c6 d5\nSicilian: c5 d6 Nf6\nKing's Indian: Nf6 g6 Bg7 d6",
-}
+def opening_text(opening: Opening) -> str:
+    return f"{opening.name}: {' '.join(opening.moves)}"
+
+
+# Newer Streamlit versions cut long rows of chips off unless told to wrap; older ones lack the option.
+WRAP = {"wrap": True} if "wrap" in inspect.signature(st.pills).parameters else {}
+
+
+def chips(title: str, options: dict[str, str], key: str, default: list[str]) -> list[str]:
+    """Clickable chips ({value: label}). Remembers what's picked when you visit another page."""
+    memory = st.session_state.setdefault("chips", {})
+    if key not in st.session_state:
+        st.session_state[key] = [v for v in memory.get(key, default) if v in options]
+    memory[key] = st.pills(title, list(options), format_func=options.get, selection_mode="multi", key=key,
+                           **WRAP)
+    return memory[key]
+
+
+def pick_openings(s: dict, board: chess.Board) -> list[Opening]:
+    """Choose what to simulate: your own openings, popular ones, or anything you type."""
+    here = f"{s['usernames']}-{s['color']}-{s['speeds']}-{s['period']}-{'.'.join(line())}"
+    side = s["your_color"]
+    picked = []
+
+    mine, older = suggested_openings(s["usernames"], s["color"], s["speeds"], s["period"], tuple(line()))
+    if mine:
+        picked += chips("From your games" + (" (older ones: too few in the chosen period)" if older else ""),
+                        mine, f"mine-{here}", default=list(mine)[:3])
+    else:
+        st.caption("You haven't played any opening 5+ times from this position, so pick from the popular ones.")
+
+    known = {frozenset(Opening.parse(text).moves) for text in mine}
+    popular = {opening_text(o): o.name for o in popular_openings(board, side)
+               if frozenset(o.moves) not in known}
+    if popular:
+        picked += chips("Popular openings", popular, f"popular-{here}", default=[])
+
+    added = st.session_state.setdefault("added_openings", {}).setdefault(here, {})
+    if added:
+        picked += chips("Added by you", added, f"added-{here}", default=list(added))
+
+    def add() -> None:
+        text = st.session_state["new-opening"].strip()
+        st.session_state.pop("add-error", None)
+        if not text:
+            return
+        try:
+            opening = fit_to_position(Opening.parse(text), board, side)
+        except ValueError as e:
+            st.session_state["add-error"] = (here, str(e))
+            return
+        value = opening_text(opening)
+        added[value] = opening.name
+        key = f"added-{here}"
+        st.session_state[key] = list(dict.fromkeys([*st.session_state.get(key, []), value]))
+        st.session_state["new-opening"] = ""
+
+    row = st.container(horizontal=True, vertical_alignment="bottom")
+    row.text_input("Add your own (name, colon, your moves)", key="new-opening", on_change=add,
+                   placeholder="e.g. London: d4 Bf4 e3 Nf3 c3")
+    row.button("Add")  # clicking it leaves the text box, which adds the opening
+    failed_at, message = st.session_state.get("add-error", (None, ""))
+    if failed_at == here:
+        st.error(message)
+
+    openings = [Opening.parse(text) for text in dict.fromkeys(picked)]
+    if openings:
+        st.caption("Your moves in each: " + " · ".join(f"**{o.name}** {' '.join(o.moves)}" for o in openings))
+    return openings
 
 
 def try_openings_page():
@@ -340,25 +411,10 @@ def try_openings_page():
     left, right = st.columns([1.05, 1], gap="large")
 
     with right:
-        mine = suggested_openings(s["usernames"], s["color"], s["speeds"], s["period"], tuple(line()))
-        default = "\n".join(m["text"] for m in mine) or EXAMPLES[s["color"]]
-        text = st.text_area("Openings to try (one per line: name, colon, your moves)", value=default,
-                            height=130, key=f"openings-{s['usernames']}-{s['color']}-{s['period']}-{'.'.join(line())}")
-        if mine:
-            st.caption("Filled in with your most-played openings from here: " + " · ".join(
-                f"{m['text'].split(':')[0]} ({m['games']} games, you scored {m['score']:.0%})" for m in mine)
-                + ". Edit or add lines to try others.")
-        else:
-            st.caption("Not enough of your games from this position to suggest openings, so these are examples.")
+        to_try = pick_openings(s, board)
         you, opp, games, judge_name = matchup_controls(s, "Games per opening")
-        to_try = [Opening.parse(t) for t in text.splitlines() if t.strip()]
-        try:
-            for o in to_try:
-                check_opening(o, board, you.color)
-        except ValueError as e:
-            st.error(str(e))
-            st.stop()
-        if st.button(f"Run simulation ({len(to_try)} openings + your usual moves)", type="primary"):
+        label = f"Run simulation ({len(to_try)} openings + your usual moves)" if to_try else "Pick an opening to run"
+        if st.button(label, type="primary", disabled=not to_try):
             with st.status(f"Simulating {len(to_try) + 1} × {games} games ...", expanded=True) as status:
                 with open_judge(judge_name, maia()) as judge:
                     results, usual = compare_openings(board, you, opp, judge, to_try, games, seed=1,

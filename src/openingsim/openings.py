@@ -81,9 +81,33 @@ def check_opening(opening: Opening, start: chess.Board, side: chess.Color) -> No
         if board.turn != side:
             board.push(chess.Move.null())  # let the opponent "pass"
         if _parse(board, san) is None:
-            raise ValueError(f"{opening.name}: {san!r} isn't a legal move there. Use your moves only, "
-                             "in standard notation, e.g. 'London: d4 Bf4 e3 Nf3 c3'.")
+            where = chess.Board().variation_san(start.move_stack) if start.move_stack else "the start"
+            raise ValueError(f"{opening.name}: you can't play {san!r} at that point (starting from {where}). "
+                             "List your moves only, in standard notation, e.g. 'London: d4 Bf4 e3 Nf3 c3'.")
         board.push_san(san)
+
+
+def fit_to_position(opening: Opening, start: chess.Board, side: chess.Color) -> Opening:
+    """Check the opening works from `start`. If it lists moves you've already played to get
+    there (e.g. the London's d4, after 1. d4), leave those out. Raises ValueError if it can't work."""
+    if not opening.moves:
+        raise ValueError(f"{opening.name}: add your moves, e.g. 'London: d4 Bf4 e3 Nf3 c3'.")
+    try:
+        check_opening(opening, start, side)
+        return opening
+    except ValueError:
+        board, yours = start.root(), []
+        for move in start.move_stack:
+            if board.turn == side:
+                yours.append(move)
+                if len(yours) > len(opening.moves) or _parse(board, opening.moves[len(yours) - 1]) != move:
+                    raise
+            board.push(move)
+        rest = Opening(opening.name, opening.moves[len(yours):])
+        if not yours or not rest.moves:
+            raise
+        check_opening(rest, start, side)
+        return rest
 
 
 @dataclass
@@ -117,8 +141,13 @@ def from_history(games: list[Game], color: chess.Color, start: chess.Board, move
                     break
             board.push(move)
 
-    found, names = [], set()
+    # The same moves in another order are the same plan: keep the order you use most.
+    plans: dict[frozenset, tuple[tuple[str, ...], list[Game]]] = {}
     for sans, group in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        plans.setdefault(frozenset(sans), (sans, []))[1].extend(group)
+
+    found, names = [], set()
+    for sans, group in sorted(plans.values(), key=lambda plan: -len(plan[1])):
         if len(group) < min_games or len(found) == limit:
             break
         if any("x" in san for san in sans):

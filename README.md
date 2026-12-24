@@ -73,9 +73,9 @@ drag pieces, or click moves, to get anywhere.
   Also lists your *key positions*: weak spots, and lines where you or your opponents vary.
 - **Compare:** what's your best *next move* in the current position? Tries the moves you play
   there plus Maia's top suggestions, and ranks them against your usual mix.
-- **Try openings:** which *whole opening* should you play? It starts with the openings you
-  play most (from your games), and you can add others as lists of your own moves
-  (`London: d4 Bf4 e3 Nf3 c3`). In each simulated game you stick to those moves while
+- **Try openings:** which *whole opening* should you play? Click the ones to test: the
+  openings you play most (from your games), popular ones that fit the position, or your own,
+  typed as a list of your moves (`London: d4 Bf4 e3 Nf3 c3`). In each simulated game you stick to those moves while
   they're legal, and the opponent replies the way they really do. Start from a position (e.g.
   after 1. e4) to compare Black defenses.
 - **Moves to fix:** opening moves you play regularly that cost you. Stockfish compares each one
@@ -140,6 +140,7 @@ src/openingsim/
   judge.py      score unfinished games: Stockfish or Maia
   compare.py    rank next-move options
   openings.py   compare whole openings
+  popular.py    well-known openings to suggest
   mistakes.py   regular opening moves that cost you
   calibrate.py  rating fit, prediction accuracy, backtest
   cli.py        terminal commands
