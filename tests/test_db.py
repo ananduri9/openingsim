@@ -21,11 +21,11 @@ def test_add_and_query(tmp_path):
 def test_fetch_log(tmp_path):
     db = GameDB(tmp_path / "t.db")
     db.add_games([make("a", played_at=5)])
-    assert db.last_fetched("lichess", "me", None) is None  # stored games alone don't count
+    assert db.fetched_period("lichess", "me", None) is None  # stored games alone don't count
     db.record_fetch("lichess", "Me", ["rapid"], 5)
     db.record_fetch("lichess", "me", ["rapid"], 3)  # older mark never moves it back
-    assert db.last_fetched("lichess", "ME", ["rapid"]) == 5
-    assert db.last_fetched("lichess", "me", ["blitz"]) is None
+    assert db.fetched_period("lichess", "ME", ["rapid"]) == (0, 5)
+    assert db.fetched_period("lichess", "me", ["blitz"]) is None
 
 
 def test_runs(tmp_path):

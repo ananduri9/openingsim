@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     username TEXT NOT NULL COLLATE NOCASE,
     speeds   TEXT NOT NULL,
     newest   INTEGER NOT NULL,
+    oldest   INTEGER NOT NULL DEFAULT 0,  -- start of the period we have (0 = all time)
     PRIMARY KEY (source, username, speeds)
 );
 
@@ -55,16 +56,38 @@ CREATE TABLE IF NOT EXISTS runs (
     params     TEXT NOT NULL,
     result     TEXT NOT NULL
 );
+
+-- Small things the app remembers between visits, like your username.
+CREATE TABLE IF NOT EXISTS settings (
+    name  TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
+
+DAY_MS = 24 * 60 * 60 * 1000
+PERIODS = {"year": 365, "2years": 730, "all": None}  # name -> days
+
+
+def period_start(period: str) -> int | None:
+    """When a period began, in unix milliseconds (None = no limit)."""
+    days = PERIODS[period]
+    return int(time.time() * 1000) - days * DAY_MS if days else None
 
 COLUMNS = [f.name for f in fields(Game)]
 
 
 class GameDB:
-    def __init__(self, path: Path | str = DEFAULT_PATH):
+    """`since_ms` hides older games from every query (they stay stored)."""
+
+    def __init__(self, path: Path | str = DEFAULT_PATH, since_ms: int | None = None):
+        self.since_ms = since_ms
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
+        columns = [row[1] for row in self.conn.execute("PRAGMA table_info(fetch_log)")]
+        if "oldest" not in columns:  # database from an older version, which always fetched everything
+            self.conn.execute("ALTER TABLE fetch_log ADD COLUMN oldest INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
 
     def add_games(self, games: Iterable[Game]) -> int:
         """Insert games, skipping ones we already have. Returns how many were new."""
@@ -74,19 +97,31 @@ class GameDB:
         self.conn.commit()
         return self.conn.total_changes - before
 
-    def last_fetched(self, source: str, username: str, speeds: list[str] | None) -> int | None:
-        """Newest game time from earlier fetches of this user + time controls."""
-        row = self.conn.execute(
-            "SELECT newest FROM fetch_log WHERE source = ? AND username = ? AND speeds = ?",
+    def fetched_period(self, source: str, username: str, speeds: list[str] | None) -> tuple[int, int] | None:
+        """(start, newest game) of what earlier fetches of this user + time controls cover."""
+        return self.conn.execute(
+            "SELECT oldest, newest FROM fetch_log WHERE source = ? AND username = ? AND speeds = ?",
             (source, username, _speeds_key(speeds)),
         ).fetchone()
-        return row[0] if row else None
 
-    def record_fetch(self, source: str, username: str, speeds: list[str] | None, newest: int) -> None:
+    def record_fetch(self, source: str, username: str, speeds: list[str] | None, newest: int,
+                     oldest: int = 0) -> None:
+        """Remember that we have every game from `oldest` to `newest`."""
         self.conn.execute(
-            "INSERT INTO fetch_log VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET newest = MAX(newest, excluded.newest)",
-            (source, username, _speeds_key(speeds), newest),
+            "INSERT INTO fetch_log (source, username, speeds, newest, oldest) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT DO UPDATE SET newest = MAX(newest, excluded.newest), "
+            # If the new period starts after the old one ended, there's a gap: only the new one counts.
+            "oldest = CASE WHEN excluded.oldest > newest THEN excluded.oldest ELSE MIN(oldest, excluded.oldest) END",
+            (source, username, _speeds_key(speeds), newest, oldest),
         )
+        self.conn.commit()
+
+    def setting(self, name: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM settings WHERE name = ?", (name,)).fetchone()
+        return row[0] if row else default
+
+    def save_setting(self, name: str, value: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (name, value))
         self.conn.commit()
 
     def save_run(self, kind: str, title: str, params: dict, result: dict) -> int:
@@ -127,6 +162,9 @@ class GameDB:
     ) -> list[Game]:
         """All stored games played by any of `usernames`, optionally filtered."""
         where, args = self._where(usernames, color=color, speeds=speeds, source=source)
+        if self.since_ms:
+            where += " AND played_at >= ?"
+            args.append(self.since_ms)
         rows = self.conn.execute(
             f"SELECT {','.join(COLUMNS)} FROM games WHERE {where} ORDER BY played_at", args
         )
@@ -134,6 +172,18 @@ class GameDB:
         for g in games:
             g.rated = bool(g.rated)  # SQLite stores booleans as 0/1
         return games
+
+    def why_no_games(self, usernames: list[str], color=None, speeds=None, source=None) -> str:
+        """A message for when `games(...)` finds nothing."""
+        who = ", ".join(usernames)
+        if self.since_ms:
+            where, args = self._where(usernames, color=color, speeds=speeds, source=source)
+            older = self.conn.execute(f"SELECT COUNT(*) FROM games WHERE {where}", args).fetchone()[0]
+            if older:
+                return (f"No games for {who} in the chosen period, but {older} older ones are stored. "
+                        "Choose a longer period to use them (`--period all` in the terminal).")
+        return (f"No matching {color + ' ' if color else ''}games stored for {who}. Run `openingsim fetch` "
+                "first, or check the time control / color.")
 
     @staticmethod
     def _where(usernames, color=None, speeds=None, source=None) -> tuple[str, list]:

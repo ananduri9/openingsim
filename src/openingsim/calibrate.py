@@ -43,14 +43,23 @@ class Fit:
     rating: int
     top1: float  # how often the player's move was the policy's most likely move
     log_likelihood: float  # average log-probability of the player's move (higher = better)
+    top3: float  # how often the player's move was among the policy's 3 most likely
+    positions: int
+
+    @property
+    def margin(self) -> float:
+        """95% margin of error on `top1`."""
+        return 1.96 * math.sqrt(self.top1 * (1 - self.top1) / self.positions)
 
 
 def evaluate_policy(policy: MovePolicy, positions, elo: int, opp_elo: int | None = None) -> Fit:
     boards = [b for b, _ in positions]
     probs = policy.predict(boards, [(elo, opp_elo or elo)] * len(boards))
-    top1 = sum(max(p, key=p.get) == m for p, (_, m) in zip(probs, positions)) / len(positions)
+    ranked = [sorted(p, key=p.get, reverse=True) for p in probs]
+    top1 = sum(r[0] == m for r, (_, m) in zip(ranked, positions)) / len(positions)
+    top3 = sum(m in r[:3] for r, (_, m) in zip(ranked, positions)) / len(positions)
     ll = sum(math.log(max(p.get(m, 0.0), 1e-6)) for p, (_, m) in zip(probs, positions)) / len(positions)
-    return Fit(elo, top1, ll)
+    return Fit(elo, top1, ll, top3, len(positions))
 
 
 def fit_rating(games: list[Game], usernames: list[str], maia: MovePolicy,
@@ -60,11 +69,18 @@ def fit_rating(games: list[Game], usernames: list[str], maia: MovePolicy,
     return [evaluate_policy(maia, positions, r) for r in ratings]
 
 
+MOVE_RANGES = ((1, 4), (5, 8), (9, 12))
+FEW_POSITIONS = 200  # with fewer test moves than this, accuracy is only a rough guide
+
+
 @dataclass
 class Accuracy:
     positions: int
     maia: Fit
     habits: Fit
+    by_move: list[tuple[str, Fit, Fit]]  # ("Moves 1-4", Maia alone, habits + Maia)
+    train_games: int
+    test_games: int
 
 
 def prediction_accuracy(games: list[Game], usernames: list[str], maia: MovePolicy, rating: int,
@@ -81,11 +97,18 @@ def prediction_accuracy(games: list[Game], usernames: list[str], maia: MovePolic
     positions = player_moves(test, usernames, max_ply=max_ply)
     if not positions:
         return None
-    return Accuracy(
-        len(positions),
-        evaluate_policy(maia, positions, rating),
-        evaluate_policy(HabitPolicy(habits, maia), positions, rating),
-    )
+
+    personal = HabitPolicy(habits, maia)
+
+    def both(tested) -> tuple[Fit, Fit]:
+        return evaluate_policy(maia, tested, rating), evaluate_policy(personal, tested, rating)
+
+    by_move = []
+    for first, last in MOVE_RANGES:
+        part = [(b, m) for b, m in positions if first <= b.fullmove_number <= last]
+        if part:
+            by_move.append((f"Moves {first}-{last}", *both(part)))
+    return Accuracy(len(positions), *both(positions), by_move, len(train), len(test))
 
 
 @dataclass

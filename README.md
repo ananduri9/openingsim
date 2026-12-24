@@ -57,13 +57,15 @@ openingsim fetch chesscom <your-username>            # or: fetch lichess <your-u
 openingsim fetch lichess <opponent-username>         # optional: someone to prepare against
 openingsim ui                                         # opens the app in your browser
 ```
-Downloads are incremental: re-running `fetch` only gets new games. Rapid games by default;
+`fetch` gets the last year of games; add `--all-time` for everything, or `--since 2024-01-31`.
+Downloads are incremental: re-running it only gets new games. Rapid games by default;
 use `--tc blitz`, `--tc rapid,blitz` or `--tc all`.
 
 ## The app (`openingsim ui`)
 
 Runs locally at http://localhost:8501 (not reachable from other computers). Enter your
-username(s), color and time control in the sidebar. All pages share one board position:
+username(s), color, time control and period (the last year by default) in the sidebar; your
+username is remembered. All pages share one board position:
 drag pieces, or click moves, to get anywhere.
 
 - **My openings:** your opening tree. Every move you've played, how often, and how you scored,
@@ -76,6 +78,11 @@ drag pieces, or click moves, to get anywhere.
   (`London: d4 Bf4 e3 Nf3 c3`). In each simulated game you stick to those moves while
   they're legal, and the opponent replies the way they really do. Start from a position (e.g.
   after 1. e4) to compare Black defenses.
+- **Moves to fix:** opening moves you play regularly that cost you. Stockfish compares each one
+  with the best move, and the list puts costly, frequent and early moves first. Your real score
+  after each move is shown beside it.
+- **Accuracy:** how often the app guesses your exact opening move, tested on your newest games
+  using habits learned only from the older ones.
 
 The opponent can be **your real opponents** (the moves people actually played against you;
 the default), **a specific player** (download their games first), or **a typical player**
@@ -94,12 +101,13 @@ Everything in the app is also available from the terminal (`openingsim <command>
 | `compare <user> --line "d4 d5 c4 dxc4"` | rank your next-move options in a position |
 | `openings <user> [--try "London: d4 Bf4 e3 Nf3"]` | compare whole openings (default: the ones you play most) |
 | `recommend <user>` | check all your key positions and summarize the best changes |
+| `mistakes <user>` | opening moves you play regularly that cost you win chance |
 | `calibrate <user>` | how well Maia predicts you, and your "Maia-equivalent" rating |
 | `backtest <user>` | trust check: simulated vs your real results in lines you play often |
 | `predict` / `simulate --line ...` | raw Maia predictions / simulations for any position and ratings |
 | `ui` | the visual app |
 
-Common options: `--color white|black`, `--tc rapid`, `--opponent <user>` (or `maia` for a
+Common options: `--color white|black`, `--tc rapid`, `--period year|2years|all`, `--opponent <user>` (or `maia` for a
 typical player), `--elo N` / `--opp-elo N` to override ratings, `--games N`, `--seed N`.
 Several accounts for one person: `openingsim stats alice alice_lichess`.
 
@@ -132,6 +140,7 @@ src/openingsim/
   judge.py      score unfinished games: Stockfish or Maia
   compare.py    rank next-move options
   openings.py   compare whole openings
+  mistakes.py   regular opening moves that cost you
   calibrate.py  rating fit, prediction accuracy, backtest
   cli.py        terminal commands
   ui/           the Streamlit app: app.py (pages), board.py (draggable board), charts.py

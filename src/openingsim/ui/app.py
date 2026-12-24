@@ -4,6 +4,8 @@ Pages share one "current position" (st.session_state.line, a list of UCI moves):
   My openings  - your opening tree on a board
   Compare      - simulate your options (next move) in the current position
   Try openings - simulate whole openings (a series of your moves) against the opponent
+  Moves to fix - moves you play regularly that Stockfish says cost you
+  Accuracy     - how well the app predicts your moves
 """
 
 from dataclasses import asdict
@@ -13,11 +15,13 @@ import chess
 import pandas as pd
 import streamlit as st
 
+from openingsim.calibrate import FEW_POSITIONS, prediction_accuracy
 from openingsim.compare import candidate_moves, compare_moves, save_comparison
-from openingsim.db import GameDB
-from openingsim.judge import open_judge
+from openingsim.db import GameDB, period_start
+from openingsim.judge import EngineMissing, StockfishJudge, open_judge
+from openingsim.mistakes import MIN_TIMES, SCAN_DEPTH, scan
 from openingsim.openings import Opening, check_opening, compare_openings, from_history
-from openingsim.players import load_sides, rating_warning
+from openingsim.players import load_sides, load_you, rating_warning
 from openingsim.policy.maia3 import Maia3Policy
 from openingsim.tree import Node, build_tree, key_positions
 from openingsim.ui.board import chessboard
@@ -39,28 +43,50 @@ def maia() -> Maia3Policy:
 
 
 @st.cache_data(ttl=300)
-def load_games(usernames: tuple, color: str, speeds: tuple | None) -> list:
-    return GameDB().games(list(usernames), color=color, speeds=list(speeds) if speeds else None)
+def load_games(usernames: tuple, color: str | None, speeds: tuple | None, period: str) -> list:
+    return GameDB(since_ms=period_start(period)).games(list(usernames), color=color, speeds=list(speeds) if speeds else None)
 
 
 @st.cache_data(ttl=300)
-def load_tree(usernames: tuple, color: str, speeds: tuple | None) -> Node | None:
-    games = load_games(usernames, color, speeds)
+def load_tree(usernames: tuple, color: str, speeds: tuple | None, period: str) -> Node | None:
+    games = load_games(usernames, color, speeds, period)
     return build_tree(games, color) if games else None
 
 
-def settings() -> dict:
-    """Sidebar settings shared by every page."""
+PERIOD_NAMES = {"year": "Last year", "2years": "Last 2 years", "all": "All time"}
+
+
+def draw_settings() -> None:
+    """Sidebar settings shared by every page. Drawn once by the main script, not by each page:
+    Streamlit forgets a page's own inputs when you leave it."""
     sb = st.sidebar
-    names = sb.text_input("Username(s)", value="ananduri123", help="Comma-separated if you use several")
+    if "usernames" not in st.session_state:
+        st.session_state.usernames = GameDB().setting("usernames")
+    names = sb.text_input("Username(s)", key="usernames", placeholder="your Chess.com or Lichess name",
+                          help="Comma-separated if you use several")
+    if names != GameDB().setting("usernames"):
+        GameDB().save_setting("usernames", names)  # remembered next time you open the app
     color = sb.radio("You play as", ["white", "black"], horizontal=True, key="color")
-    tc = sb.selectbox("Time control", ["rapid", "blitz", "bullet", "classical", "all"])
-    sb.caption("To download new games: `openingsim fetch chesscom <user>` in a terminal.")
+    tc = sb.selectbox("Time control", ["rapid", "blitz", "bullet", "classical", "all"], key="tc")
+    period = sb.selectbox("Games from", list(PERIOD_NAMES), format_func=PERIOD_NAMES.get, key="period")
+    sb.caption("To download new games: `openingsim fetch chesscom <user>` in a terminal. "
+               "It gets the last year; add `--all-time` for everything.")
     if sb.button("Reload games"):
         st.cache_data.clear()  # games, trees and suggestions
+        sides.clear()
+        st.session_state.pop("mistakes", None)
     usernames = tuple(u.strip() for u in names.split(",") if u.strip())
-    return {"usernames": usernames, "color": color, "speeds": None if tc == "all" else (tc,),
-            "your_color": chess.WHITE if color == "white" else chess.BLACK}
+    st.session_state.settings = {
+        "usernames": usernames, "color": color, "speeds": None if tc == "all" else (tc,), "period": period,
+        "your_color": chess.WHITE if color == "white" else chess.BLACK}
+
+
+def settings() -> dict:
+    return st.session_state.settings
+
+
+def no_games(s: dict, color: str | None) -> None:
+    st.info(GameDB(since_ms=period_start(s["period"])).why_no_games(list(s["usernames"]), color, s["speeds"]))
 
 
 def line() -> list[str]:
@@ -119,10 +145,9 @@ def board_with_moves(board: chess.Board, arrows, flipped: bool, key: str) -> Non
 def openings_page():
     s = settings()
     st.title("My openings")
-    root = load_tree(s["usernames"], s["color"], s["speeds"])
+    root = load_tree(s["usernames"], s["color"], s["speeds"], s["period"])
     if root is None:
-        st.info("No games stored for these settings. Download them first, e.g. "
-                "`openingsim fetch chesscom ananduri123 --tc rapid`.")
+        no_games(s, s["color"])
         return
 
     breadcrumbs()
@@ -172,8 +197,8 @@ def openings_page():
 # ---- page 2: compare -----------------------------------------------------------
 
 @st.cache_resource(max_entries=8)
-def sides(usernames, your_color, speeds, opponent, opp_elo, elo):
-    return load_sides(GameDB(), list(usernames), your_color, list(speeds) if speeds else None, None,
+def sides(usernames, your_color, speeds, period, opponent, opp_elo, elo):
+    return load_sides(GameDB(since_ms=period_start(period)), list(usernames), your_color, list(speeds) if speeds else None, None,
                       maia(), opponent, opp_elo, elo)
 
 
@@ -196,7 +221,7 @@ def matchup_controls(s: dict, games_label: str):
     if mode == "A specific player" and not opponent:
         st.stop()
     try:
-        you, opp, _ = sides(s["usernames"], s["your_color"], s["speeds"], opponent,
+        you, opp, _ = sides(s["usernames"], s["your_color"], s["speeds"], s["period"], opponent,
                             int(opp_elo) if opp_elo else None, int(elo) if elo else None)
     except ValueError as e:
         st.error(str(e))
@@ -285,12 +310,13 @@ def past_runs(kind: str, state_key: str) -> None:
 # ---- page 3: try whole openings -------------------------------------------------
 
 @st.cache_data(ttl=300)
-def suggested_openings(usernames: tuple, color: str, speeds: tuple | None, moves: tuple) -> list[dict]:
+def suggested_openings(usernames: tuple, color: str, speeds: tuple | None, period: str,
+                       moves: tuple) -> list[dict]:
     """Your most-played openings from this position (as plain dicts, so they can be cached)."""
     start = chess.Board()
     for uci in moves:
         start.push_uci(uci)
-    played = from_history(load_games(usernames, color, speeds), chess.WHITE if color == "white" else chess.BLACK,
+    played = from_history(load_games(usernames, color, speeds, period), chess.WHITE if color == "white" else chess.BLACK,
                           start)
     return [{"text": f"{p.opening.name}: {' '.join(p.opening.moves)}", "games": p.games, "score": p.score}
             for p in played]
@@ -314,10 +340,10 @@ def try_openings_page():
     left, right = st.columns([1.05, 1], gap="large")
 
     with right:
-        mine = suggested_openings(s["usernames"], s["color"], s["speeds"], tuple(line()))
+        mine = suggested_openings(s["usernames"], s["color"], s["speeds"], s["period"], tuple(line()))
         default = "\n".join(m["text"] for m in mine) or EXAMPLES[s["color"]]
         text = st.text_area("Openings to try (one per line: name, colon, your moves)", value=default,
-                            height=130, key=f"openings-{s['usernames']}-{s['color']}-{'.'.join(line())}")
+                            height=130, key=f"openings-{s['usernames']}-{s['color']}-{s['period']}-{'.'.join(line())}")
         if mine:
             st.caption("Filled in with your most-played openings from here: " + " · ".join(
                 f"{m['text'].split(':')[0]} ({m['games']} games, you scored {m['score']:.0%})" for m in mine)
@@ -377,11 +403,124 @@ def show_openings_run(run: dict) -> None:
                 "(dashed line). An opening is only *better* if it beats that by more than the margin of error.")
 
 
+# ---- page 4: moves to fix --------------------------------------------------------
+
+def mistakes_page():
+    s = settings()
+    st.title("Moves to fix")
+    st.caption("Opening moves you play again and again that cost you win chance, compared with the best move. "
+               "Most important first: cost × how often you play it, with earlier moves counting more.")
+    root = load_tree(s["usernames"], s["color"], s["speeds"], s["period"])
+    if root is None:
+        no_games(s, s["color"])
+        return
+
+    scanned_for = (s["usernames"], s["color"], s["speeds"], s["period"])
+    if st.button(f"Check my openings ({root.games} games)", type="primary"):
+        try:
+            with st.spinner("Stockfish is checking your regular moves ..."):
+                # Keep every cost, so the filters below work without checking again.
+                found = scan(root, s["color"], lambda: StockfishJudge(SCAN_DEPTH), min_cost=0.001)
+        except EngineMissing as e:
+            st.error(str(e))
+            return
+        st.session_state.mistakes = (scanned_for, found)
+    saved_for, found = st.session_state.get("mistakes", (None, []))
+    if saved_for != scanned_for:
+        return
+
+    c1, c2 = st.columns(2)
+    min_cost = c1.slider("Hide moves that cost less than (points of win chance)", 1, 20, 3)
+    min_times = c2.slider("Hide moves played fewer times than", MIN_TIMES, 50, MIN_TIMES)
+    shown = [m for m in found if m.cost * 100 >= min_cost and m.habit.times >= min_times]
+    if not shown:
+        st.success("None of your regular opening moves cost that much. Lower the filters to see smaller ones.")
+        return
+
+    st.dataframe(pd.DataFrame([{
+        "Position": m.habit.line_text, "You play": m.habit.san, "Better": m.best_san,
+        "Win chance lost": m.cost * 100, "Times played": f"{m.habit.times} of {m.habit.visits}",
+        "Your real score after it": f"{m.habit.played.score:.0%} ± {m.habit.played.margin:.0%}",
+    } for m in shown]), hide_index=True, column_config={
+        "Win chance lost": st.column_config.NumberColumn(format="%.0f points")})
+    st.caption(f"Your average score is {root.score:.0%}. Cost comes from Stockfish; your real score is there "
+               "for context, and is noisy when you've only played a move a few times.")
+
+    pick = st.selectbox("Show on the board", range(len(shown)),
+                        format_func=lambda i: f"{shown[i].habit.line_text}: {shown[i].best_san} "
+                                              f"instead of {shown[i].habit.san}")
+    m = shown[pick]
+    left, right = st.columns([1.05, 1], gap="large")
+    with left:
+        chessboard(chess.Board(m.habit.fen), [arrow(m.habit.move, "worse"), arrow(m.best, "better")],
+                   flipped=s["color"] == "black", draggable=False, key="mistakes-board")
+    with right:
+        st.markdown(f"**Red:** {m.habit.san}, your usual move. **Blue:** {m.best_san}, Stockfish's choice.")
+        st.markdown("Stockfish picks the *best* move, which isn't always the easiest to play. "
+                    "Compare simulates both at your level.")
+        if st.button("Compare my options here →", type="primary"):
+            set_line(m.habit.line)
+            st.switch_page(PAGES["compare"])
+
+
+# ---- page 5: accuracy -------------------------------------------------------------
+
+@st.cache_data(ttl=3600, show_spinner="Predicting your moves ...")
+def accuracy(usernames: tuple, speeds: tuple | None, period: str):
+    db = GameDB(since_ms=period_start(period))
+    you, _ = load_you(db, list(usernames), chess.WHITE, list(speeds) if speeds else None, None, maia())
+    games = load_games(usernames, None, speeds, period)
+    return you.rating, prediction_accuracy(games, list(usernames), maia(), you.rating)
+
+
+def accuracy_page():
+    s = settings()
+    st.title("Accuracy")
+    st.caption("How well does the app predict *your* opening moves? It learns your habits from your older "
+               "games, then guesses each move in your newest ones, which it hasn't seen. "
+               "Covers your first 12 moves, as both colors.")
+    if not load_games(s["usernames"], None, s["speeds"], s["period"]):
+        no_games(s, None)
+        return
+    rating, acc = accuracy(s["usernames"], s["speeds"], s["period"])
+    if acc is None:
+        st.info("Not enough games to test on. Choose a longer period or download more.")
+        return
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Guesses your exact move", f"{acc.habits.top1:.0%}",
+              f"{(acc.habits.top1 - acc.maia.top1) * 100:+.0f} points vs Maia alone")
+    c2.metric("Your move is in its top 3", f"{acc.habits.top3:.0%}",
+              f"{(acc.habits.top3 - acc.maia.top3) * 100:+.0f} points vs Maia alone")
+    c3.metric("Moves tested", f"{acc.positions:,}")
+    st.markdown(f"Learned from **{acc.train_games}** games, tested on the newest **{acc.test_games}**. "
+                f"*Maia alone* is a typical player rated {rating}, without your habits.")
+    if acc.positions < FEW_POSITIONS:
+        st.warning("That's few moves to test on, so treat these numbers as rough.")
+    rows = [*acc.by_move, ("All", acc.maia, acc.habits)]
+    st.dataframe(pd.DataFrame([{
+        "Part of the game": label, "Moves tested": personal.positions,
+        "Your habits + Maia": f"{personal.top1:.0%} ± {personal.margin:.0%}",
+        "Maia alone": f"{base.top1:.0%} ± {base.margin:.0%}",
+        "Top 3 (habits + Maia)": f"{personal.top3:.0%}",
+    } for label, base, personal in rows]), hide_index=True)
+    st.caption("People don't always play the same move in the same position, so 100% isn't possible.")
+
+
 # ---- navigation -----------------------------------------------------------------
 
 PAGES = {
     "openings": st.Page(openings_page, title="My openings", icon=":material/account_tree:", default=True),
     "compare": st.Page(compare_page, title="Compare", icon=":material/compare_arrows:"),
     "openings_try": st.Page(try_openings_page, title="Try openings", icon=":material/route:"),
+    "mistakes": st.Page(mistakes_page, title="Moves to fix", icon=":material/build:"),
+    "accuracy": st.Page(accuracy_page, title="Accuracy", icon=":material/target:"),
 }
-st.navigation(list(PAGES.values())).run()
+page = st.navigation(list(PAGES.values()))
+draw_settings()
+if settings()["usernames"]:
+    page.run()
+else:
+    st.title("Welcome to openingsim")
+    st.info("Enter your username in the sidebar to start. If you haven't downloaded your games yet, "
+            "run `openingsim fetch chesscom <user>` (or `lichess`) in a terminal first.")

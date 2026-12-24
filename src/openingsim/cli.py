@@ -9,7 +9,7 @@ from typing import Annotated
 import chess
 import typer
 
-from .db import GameDB
+from .db import PERIODS, GameDB, period_start
 from .models import SPEEDS
 from .sources import SOURCES, SourceError
 from .tree import DEFAULT_MAX_PLY, Node, build_tree, key_positions
@@ -20,6 +20,7 @@ app = typer.Typer(help="Personalized chess opening simulator.", no_args_is_help=
 TcOpt = Annotated[str, typer.Option("--tc", help="Time control(s): rapid, blitz,rapid, or all")]
 ColorOpt = Annotated[str, typer.Option(help="Which side you played: white or black")]
 SourceOpt = Annotated[str | None, typer.Option(help="Only games from: lichess or chesscom")]
+PeriodOpt = Annotated[str, typer.Option(help="Use games from the last: year, 2years, or all")]
 Usernames = Annotated[list[str], typer.Argument(help="One or more usernames (same person)")]
 
 
@@ -43,6 +44,13 @@ def check_color(color: str) -> str:
     return color
 
 
+def open_db(period: str) -> GameDB:
+    """The stored games, limited to a period."""
+    if period not in PERIODS:
+        raise typer.BadParameter(f"period must be one of: {', '.join(PERIODS)}")
+    return GameDB(since_ms=period_start(period))
+
+
 def check_judge(name: str) -> str:
     if name not in ("stockfish", "maia"):
         raise typer.BadParameter("judge must be stockfish or maia")
@@ -54,9 +62,11 @@ def fetch(
     source: Annotated[str, typer.Argument(help="lichess or chesscom")],
     username: str,
     tc: TcOpt = "rapid",
-    since: Annotated[str | None, typer.Option(help="Only games after this date, YYYY-MM-DD")] = None,
+    since: Annotated[str | None, typer.Option(
+        help="Only games after this date, YYYY-MM-DD (default: the last year)")] = None,
+    all_time: Annotated[bool, typer.Option("--all-time", help="Download every game, not just the last year")] = False,
     max_games: Annotated[int | None, typer.Option("--max", help="Stop after this many games")] = None,
-    full: Annotated[bool, typer.Option(help="Re-download everything, not just new games")] = False,
+    full: Annotated[bool, typer.Option(help="Re-download games we already have, too")] = False,
 ):
     """Download a player's games and save them locally."""
     if source not in SOURCES:
@@ -64,20 +74,29 @@ def fetch(
     speeds = parse_tc(tc)
     db = GameDB()
 
-    since_ms = None
-    if since:
-        since_ms = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() * 1000)
-    if not full:  # only download games newer than what we already have
-        latest = db.last_fetched(source, username, speeds)
-        if latest and (since_ms is None or latest > since_ms):
-            since_ms = latest
-            typer.echo(f"Already have games up to {_date(latest)}; downloading newer ones.")
+    if since and all_time:
+        raise typer.BadParameter("use either --since or --all-time, not both")
+    if all_time:
+        start = 0
+    elif since:
+        try:
+            start = int(datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() * 1000)
+        except ValueError:
+            raise typer.BadParameter("--since must be a date like 2025-06-30")
+    else:
+        start = period_start("year")
+    have = db.fetched_period(source, username, speeds)
+    if have and have[0] <= start and not full:  # we have this period: only get games since then
+        start = have[1]
+        typer.echo(f"Already have games up to {_date(start)}; downloading newer ones.")
+    elif start:
+        typer.echo(f"Downloading games since {_date(start)}." + ("" if since else " Use --all-time for older ones."))
 
     seen = added = 0
     newest = None
     batch = []
     try:
-        for game in SOURCES[source](username, speeds, since_ms, max_games):
+        for game in SOURCES[source](username, speeds, start or None, max_games):
             batch.append(game)
             seen += 1
             newest = max(newest or 0, game.played_at)
@@ -90,8 +109,10 @@ def fetch(
         raise typer.Exit(1)
     finally:
         added += db.add_games(batch)  # keep what we got, even if interrupted
-    if newest:  # only after a complete download, so an interrupted one gets retried
-        db.record_fetch(source, username, speeds, newest)
+    # Only remember complete downloads, so one that was interrupted or cut short by --max gets retried.
+    complete = not (max_games and seen >= max_games)
+    if complete and (newest or have):
+        db.record_fetch(source, username, speeds, newest or have[1], start)
     typer.echo(f"Done: {seen} games downloaded, {added} new.")
 
 
@@ -121,13 +142,14 @@ def tree(
     color: ColorOpt = "white",
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     depth: Annotated[int, typer.Option(help="How many full moves to show")] = 6,
     min_games: Annotated[int, typer.Option(help="Hide lines with fewer games")] = 3,
     start: Annotated[str, typer.Option(help="Start from a line, e.g. 'e4 c5 Nf3'")] = "",
     json_out: Annotated[str | None, typer.Option("--json", help="Also save the full tree here")] = None,
 ):
     """Print the opening tree: your moves, the replies you face, and your score."""
-    root = _load_tree(usernames, check_color(color), tc, source)
+    root = _load_tree(usernames, check_color(color), tc, source, period)
     node = root.find(start.split())
     if node is None:
         typer.secho(f"Line {start!r} not found in these games.", fg="red", err=True)
@@ -147,12 +169,13 @@ def positions(
     color: ColorOpt = "white",
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     min_games: Annotated[int, typer.Option(help="Ignore positions with fewer games")] = 10,
     limit: Annotated[int, typer.Option(help="How many to show")] = 20,
     json_out: Annotated[str | None, typer.Option("--json", help="Also save them here")] = None,
 ):
     """List key positions to simulate from (weak spots and branching points)."""
-    root = _load_tree(usernames, check_color(color), tc, source)
+    root = _load_tree(usernames, check_color(color), tc, source, period)
     found = key_positions(root, color, min_games=min_games)
     if not found:
         typer.echo("No key positions found. Try a lower --min-games.")
@@ -173,6 +196,41 @@ def positions(
         with open(json_out, "w") as f:
             json.dump(rows, f, indent=1)
         typer.echo(f"\nSaved {len(rows)} positions to {json_out}")
+
+
+@app.command()
+def mistakes(
+    usernames: Usernames,
+    color: ColorOpt = "white",
+    tc: TcOpt = "rapid",
+    source: SourceOpt = None,
+    period: PeriodOpt = "year",
+    min_times: Annotated[int, typer.Option(help="Only moves you've played this often in a position")] = 5,
+    min_cost: Annotated[float, typer.Option(help="Only moves that lose at least this many points of win chance")] = 3,
+    limit: Annotated[int, typer.Option(help="How many to show")] = 15,
+):
+    """Opening moves you play regularly that cost you, according to Stockfish."""
+    from .judge import EngineMissing, StockfishJudge
+    from .mistakes import SCAN_DEPTH, scan
+
+    root = _load_tree(usernames, check_color(color), tc, source, period)
+    typer.echo(f"Checking your regular opening moves in {root.games} games as {color} ...", err=True)
+    try:
+        found = scan(root, color, lambda: StockfishJudge(SCAN_DEPTH), min_cost / 100, min_times)
+    except EngineMissing as e:
+        typer.secho(str(e), fg="red", err=True)
+        raise typer.Exit(1)
+    if not found:
+        typer.echo("None of your regular opening moves cost that much. Try a lower --min-cost or --min-times.")
+        return
+
+    typer.echo(f"\n{len(found)} moves to fix, most important first (your average score: {root.score:.0%})\n")
+    for i, m in enumerate(found[:limit], 1):
+        h = m.habit
+        typer.echo(f"{i:>2}. {h.line_text}\n"
+                   f"    Play {m.best_san} instead of {h.san}: {h.san} loses {m.cost * 100:.0f} points of win chance\n"
+                   f"    You chose it {h.times} of {h.visits} times and scored {h.played.score:.0%} ± {h.played.margin:.0%}")
+    typer.echo("\nRanked by cost x how often you play it, with earlier moves counting more.")
 
 
 LineOpt = Annotated[str, typer.Option(help="Start after these moves, e.g. 'd4 d5 c4 dxc4'")]
@@ -281,6 +339,7 @@ def compare(
     elo: EloOpt = None,
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     games: GamesOpt = 1000,
     candidates: Annotated[int, typer.Option(help="How many of Maia's top moves to add to yours")] = 3,
     until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
@@ -293,7 +352,7 @@ def compare(
     from .judge import open_judge
 
     board = _start_board(line, fen)
-    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model, period)
     if board.turn != you.color:
         raise typer.BadParameter(f"it's not {color}'s move after this line")
 
@@ -318,6 +377,7 @@ def recommend(
     elo: EloOpt = None,
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     positions: Annotated[int, typer.Option(help="How many of your key positions to check")] = 3,
     min_games: Annotated[int, typer.Option(help="Only positions you've reached this often")] = 10,
     games: Annotated[int, typer.Option(help="Games per move in the first, quick check")] = 500,
@@ -336,7 +396,7 @@ def recommend(
     from .compare import Recommendation, candidate_moves, compare_moves, save_comparison
     from .judge import open_judge
 
-    maia, you, opp, root = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    maia, you, opp, root = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model, period)
     spots = [kp for kp in key_positions(root, color, min_games=min_games)
              if kp.node.white_to_move == (you.color == chess.WHITE)][:positions]
     if not spots:
@@ -395,6 +455,7 @@ def openings(
     elo: EloOpt = None,
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     games: GamesOpt = 1000,
     until_move: Annotated[int, typer.Option(help="Stop and judge at this move number")] = 30,
     judge: JudgeOpt = "stockfish",
@@ -406,11 +467,11 @@ def openings(
     from .openings import Opening, check_opening, compare_openings, from_history
 
     board = _start_board(line, None)
-    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model)
+    maia, you, opp, _ = _setup(usernames, color, tc, source, opponent, opp_elo, elo, model, period)
     if tries:
         to_try = [Opening.parse(t) for t in tries]
     else:
-        played = from_history(GameDB().games(usernames, color=color, speeds=parse_tc(tc), source=source),
+        played = from_history(open_db(period).games(usernames, color=color, speeds=parse_tc(tc), source=source),
                               you.color, board)
         if not played:
             raise typer.BadParameter("not enough of your games from this position to suggest openings; "
@@ -447,17 +508,18 @@ def calibrate(
     usernames: Usernames,
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     model: ModelOpt = "5m",
 ):
     """How well does Maia predict you? Finds your Maia-equivalent rating."""
-    from .calibrate import fit_rating, prediction_accuracy
+    from .calibrate import FEW_POSITIONS, fit_rating, prediction_accuracy
     from .players import load_you
     from .policy.maia3 import Maia3Policy
 
-    db = GameDB()
+    db = open_db(period)
     games = db.games(usernames, speeds=parse_tc(tc), source=source)
     if not games:
-        typer.secho("No matching games stored. Run `openingsim fetch` first.", fg="red", err=True)
+        typer.secho(db.why_no_games(usernames, None, parse_tc(tc), source), fg="red", err=True)
         raise typer.Exit(1)
     maia = Maia3Policy(model)
     you, _ = load_you(db, usernames, chess.WHITE, parse_tc(tc), source, maia)
@@ -475,8 +537,15 @@ def calibrate(
     if acc:
         typer.echo(f"\nOpening moves (first 12), tested on your newest 20% of games ({acc.positions} moves),"
                    f"\nwith habits learned from the older 80%:")
-        typer.echo(f"  Maia alone (at {you.rating}):    {acc.maia.top1:5.1%} guessed exactly")
-        typer.echo(f"  Your habits + Maia:      {acc.habits.top1:5.1%} guessed exactly")
+        typer.echo(f"  Maia alone (at {you.rating}):    {acc.maia.top1:5.1%} ± {acc.maia.margin:.1%} guessed exactly, "
+                   f"{acc.maia.top3:.1%} in its top 3")
+        typer.echo(f"  Your habits + Maia:      {acc.habits.top1:5.1%} ± {acc.habits.margin:.1%} guessed exactly, "
+                   f"{acc.habits.top3:.1%} in its top 3")
+        for label, base, personal in acc.by_move:
+            typer.echo(f"    {label:<12} {base.top1:5.1%} Maia alone, {personal.top1:5.1%} with your habits "
+                       f"({base.positions} moves)")
+        if acc.positions < FEW_POSITIONS:
+            typer.echo("  That's few moves to test on, so treat these as rough.")
 
     diff = best.rating - you.rating
     typer.echo(f"\nMaia plays most like you at {best.rating}, {abs(diff)} points "
@@ -491,6 +560,7 @@ def backtest(
     color: ColorOpt = "white",
     tc: TcOpt = "rapid",
     source: SourceOpt = None,
+    period: PeriodOpt = "year",
     elo: EloOpt = None,
     opp_elo: OppEloOpt = None,
     positions: Annotated[int, typer.Option(help="How many of your most-played positions to test")] = 8,
@@ -505,7 +575,7 @@ def backtest(
     from .calibrate import backtest as run_backtest
     from .judge import open_judge
 
-    maia, you, opp, root = _setup(usernames, color, tc, source, None, opp_elo, elo, model)
+    maia, you, opp, root = _setup(usernames, color, tc, source, None, opp_elo, elo, model, period)
     with open_judge(check_judge(judge), maia) as j:
         rows = run_backtest(root, you, opp, j, min_games, positions, games, until_move, seed,
                             progress=lambda text: typer.echo(f"  simulating {text} ...", err=True))
@@ -544,7 +614,7 @@ def ui(port: Annotated[int, typer.Option(help="Port for the local web app")] = 8
                     "--browser.gatherUsageStats", "false"], check=False)
 
 
-def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
+def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model, period):
     """Load Maia, you and the opponent, and print exactly who plays and at what rating."""
     from .players import load_sides, rating_warning
     from .policy.maia3 import Maia3Policy
@@ -552,7 +622,7 @@ def _setup(usernames, color, tc, source, opponent, opp_elo, elo, model):
     your_color = chess.WHITE if check_color(color) == "white" else chess.BLACK
     maia = Maia3Policy(model)
     try:
-        you, opp, root = load_sides(GameDB(), usernames, your_color, parse_tc(tc), source, maia,
+        you, opp, root = load_sides(open_db(period), usernames, your_color, parse_tc(tc), source, maia,
                                     opponent, opp_elo, elo)
     except ValueError as e:
         typer.secho(str(e), fg="red", err=True)
@@ -604,11 +674,11 @@ def _describe(board: chess.Board, line: str, fen: str | None) -> str:
     return "the start position"
 
 
-def _load_tree(usernames: list[str], color: str, tc: str, source: str | None) -> Node:
-    games = GameDB().games(usernames, color=color, speeds=parse_tc(tc), source=source)
+def _load_tree(usernames: list[str], color: str, tc: str, source: str | None, period: str) -> Node:
+    db = open_db(period)
+    games = db.games(usernames, color=color, speeds=parse_tc(tc), source=source)
     if not games:
-        typer.secho("No matching games stored. Run `openingsim fetch` first, or check --tc/--color.",
-                    fg="red", err=True)
+        typer.secho(db.why_no_games(usernames, color, parse_tc(tc), source), fg="red", err=True)
         raise typer.Exit(1)
     return build_tree(games, color, max_ply=DEFAULT_MAX_PLY)
 

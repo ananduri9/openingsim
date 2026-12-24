@@ -36,6 +36,10 @@ def open_judge(name: str, maia, depth: int = 12) -> Iterator[Judge]:
         judge.close()
 
 
+class EngineMissing(Exception):
+    """Stockfish couldn't be started. The message is meant for the user."""
+
+
 class StockfishJudge:
     """Stockfish at a fixed depth, several engines in parallel (one per CPU core)."""
 
@@ -43,17 +47,28 @@ class StockfishJudge:
         self.depth = depth
         self.engines = []
         for _ in range(workers or max(1, (os.cpu_count() or 2) - 2)):
-            engine = chess.engine.SimpleEngine.popen_uci(path)
+            try:
+                engine = chess.engine.SimpleEngine.popen_uci(path)
+            except FileNotFoundError:
+                raise EngineMissing("Stockfish isn't installed, or isn't on your PATH. "
+                                    "See Setup in the README.") from None
             engine.configure({"Threads": 1, "Hash": 16, "UCI_ShowWDL": True})
             self.engines.append(engine)
 
     def evaluate(self, boards: list[chess.Board], white_elo: int = 0, black_elo: int = 0) -> list[WDL]:
-        # Give each engine an equal slice of the boards.
+        return self._in_parallel(self._evaluate_slice, boards)
+
+    def compare_to_best(self, items: list[tuple[chess.Board, chess.Move]]) -> list[tuple[chess.Move, float]]:
+        """For each (position, move): the best move, and how much win chance the given move loses (0..1)."""
+        return self._in_parallel(self._compare_slice, items)
+
+    def _in_parallel(self, work, items: list) -> list:
+        """Give each engine an equal slice of the items; results come back in the original order."""
         n = len(self.engines)
-        slices = [boards[i::n] for i in range(n)]
+        slices = [items[i::n] for i in range(n)]
         with ThreadPoolExecutor(n) as pool:
-            parts = list(pool.map(self._evaluate_slice, self.engines, slices))
-        results: list[WDL] = [None] * len(boards)  # type: ignore[list-item]
+            parts = list(pool.map(work, self.engines, slices))
+        results = [None] * len(items)
         for i, part in enumerate(parts):
             results[i::n] = part
         return results
@@ -67,9 +82,28 @@ class StockfishJudge:
             out.append((w.wins / 1000, w.draws / 1000, w.losses / 1000))
         return out
 
+    def _compare_slice(self, engine: chess.engine.SimpleEngine, items) -> list[tuple[chess.Move, float]]:
+        limit = chess.engine.Limit(depth=self.depth)
+        out = []
+        for board, move in items:
+            top = engine.analyse(board, limit)
+            best = top["pv"][0]
+            cost = 0.0
+            if best != move:
+                yours = engine.analyse(board, limit, root_moves=[move])
+                cost = max(0.0, _win_chance(top, board) - _win_chance(yours, board))
+            out.append((best, cost))
+        return out
+
     def close(self) -> None:
         for engine in self.engines:
             engine.quit()
+
+
+def _win_chance(info, board: chess.Board) -> float:
+    """Win chance for the side to move, on Lichess's scale. It's based on human games;
+    Stockfish's own win/draw/loss numbers assume near-perfect play from here on."""
+    return info["score"].pov(board.turn).wdl(model="lichess").expectation()
 
 
 class MaiaJudge:

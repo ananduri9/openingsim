@@ -122,3 +122,11 @@ def test_evaluate_policy_log_likelihood():
     board = chess.Board()
     fit = evaluate_policy(UniformPolicy(), [(board, chess.Move.from_uci("e2e4"))], 1500)
     assert fit.log_likelihood == pytest.approx(-2.9957, abs=1e-3)  # log(1/20)
+
+
+def test_accuracy_top3_and_breakdown():
+    games = [game("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 e1g1 e8g8", t=t) for t in range(10)]
+    acc = prediction_accuracy(games, ["me"], UniformPolicy(), rating=1500)
+    assert (acc.train_games, acc.test_games, acc.positions) == (8, 2, 10)
+    assert acc.habits.top3 == 1.0 and acc.habits.margin == 0.0
+    assert [(label, habits.positions) for label, _, habits in acc.by_move] == [("Moves 1-4", 8), ("Moves 5-8", 2)]

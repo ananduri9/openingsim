@@ -66,8 +66,7 @@ def load_opponent(
     if opponent and opponent != TYPICAL:
         games = _games(db, [opponent], color, speeds, source)
         if not games:
-            raise ValueError(f"No {chess.COLOR_NAMES[color]} games stored for {opponent}. "
-                             f"Run `openingsim fetch` for them first.")
+            raise ValueError(db.why_no_games([opponent], chess.COLOR_NAMES[color], speeds, source))
         tree = build_tree(games, chess.COLOR_NAMES[color])
         all_games = db.games([opponent], speeds=speeds, source=source)
         rating, note = _rating(all_games, lambda g: _own_elo(g, [opponent]), "their", opp_elo)
@@ -115,8 +114,7 @@ def load_sides(db: GameDB, usernames: list[str], color: chess.Color, speeds, sou
                ) -> tuple[Side, Side, Node]:
     """You + your opponent for one color. Raises ValueError with a user-facing message."""
     if not _games(db, usernames, color, speeds, source):
-        raise ValueError("No matching games stored. Run `openingsim fetch` first, or check the "
-                         "time control / color.")
+        raise ValueError(db.why_no_games(usernames, chess.COLOR_NAMES[color], speeds, source))
     you, root = load_you(db, usernames, color, speeds, source, maia, elo)
     opp = load_opponent(db, root, usernames, not color, speeds, source, maia, opponent, opp_elo)
     return you, opp, root
